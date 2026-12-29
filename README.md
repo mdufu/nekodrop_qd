@@ -2,9 +2,9 @@
 
 **轻点是一款需要配合 [NekoDrop](https://github.com/zheznanohana/nekodrop) 使用的 Windows 插件。** 在 NekoDrop 中安装并启用轻点后，就能用电脑的鼠标和键盘通过蓝牙控制 iPhone 或 iPad。
 
-[下载 NekoDrop](https://github.com/zheznanohana/nekodrop/releases) · **[下载已发布的 0.9.0 插件](https://github.com/mdufu/nekodrop_qd/releases/download/v0.9.0/local.nekomouse-0.9.0.nekoplugin)** · [查看版本说明](https://github.com/mdufu/nekodrop_qd/releases/tag/v0.9.0)
+[下载 NekoDrop](https://github.com/zheznanohana/nekodrop/releases) · **[下载轻点 0.9.2 插件](https://github.com/mdufu/nekodrop_qd/releases/download/v0.9.2/local.nekomouse-0.9.2.nekoplugin)** · [查看版本说明](https://github.com/mdufu/nekodrop_qd/releases/tag/v0.9.2)
 
-当前源码为 **0.9.2**。要使用 0.9.1 新增的虚拟屏恢复功能或 0.9.2 新增的自动广播，请按[构建说明](#构建)生成插件包。上方的 0.9.0 安装包支持登录时启动助手，广播需要手动开启。
+**0.9.2** 支持[自动广播](#自动启动)。助手意外退出后，重新启动时可以恢复同一登录会话内由轻点创建的虚拟屏。
 
 ## 第一次使用
 
