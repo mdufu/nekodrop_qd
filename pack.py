@@ -18,7 +18,8 @@ store = out / f"NekoMouse-{version}-store"
 template = root / "STORE.md"
 # Keep local settings, notes, build outputs and diagnostic scripts out of the source ZIP.
 sources = [manifest, template, root / "README.md", root / "build.cmd", root / "pack.py",
-           root / "test_plugin.py", root / "resource.rc", *root.glob("*.cpp"), *root.glob("*.h")]
+           root / "resource.rc", root / "art.cpp", root / "desktop.cpp", root / "plugin.cpp",
+           *root.glob("*.h")]
 for package, members in (
     (plugin, [manifest, worker]),
     (kit, [plugin, desktop, root / "README.md"]),

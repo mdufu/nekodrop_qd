@@ -5,7 +5,7 @@
 ## 源码与构建
 
 - [源码与安装说明](https://github.com/{repo}/tree/{tag}) · [发布文件](https://github.com/{repo}/releases/tag/{tag})
-- 安装 Visual Studio 2022 的「使用 C++ 的桌面开发」、含 C++/WinRT 的 Windows SDK 和 Python 3。在仓库根目录运行 `build.cmd`，脚本会编译、运行离线测试并打包。
+- 安装 Visual Studio 2022 的「使用 C++ 的桌面开发」、含 C++/WinRT 的 Windows SDK 和 Python 3。在仓库根目录运行 `build.cmd`，脚本会生成图标、编译程序并打包。
 - 商店使用 `{asset}`，SHA-256 为 `{sha256}`。
 
 ## 需审核的桌面助手

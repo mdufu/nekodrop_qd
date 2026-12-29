@@ -1,19 +1,20 @@
 # 轻点 · 蓝牙鼠标 0.9.0
 
-把 Windows 电脑变成 iPhone 或 iPad 的蓝牙鼠标和键盘。鼠标滑入手机所在的虚拟屏，就能在手机上移动、点击和滚动。开启「键盘跟随鼠标」后，键盘也会一起切换。滑回电脑或按 **Esc** 即可返回。
+**轻点是一款需要配合 [NekoDrop](https://github.com/zheznanohana/nekodrop) 使用的 Windows 插件。** 在 NekoDrop 中安装并启用轻点后，就能用电脑的鼠标和键盘通过蓝牙控制 iPhone 或 iPad。
 
-**[下载 0.9.0 安装包](https://github.com/571941879/nekodrop_qd/releases/download/v0.9.0/local.nekomouse-0.9.0.nekoplugin)** · [查看版本说明](https://github.com/571941879/nekodrop_qd/releases/tag/v0.9.0)
-
-所有设置都在 NekoDrop 的「轻点 · 蓝牙鼠标」页面。后台助手没有独立控制窗、任务栏按钮或第二个托盘菜单。只传输键鼠操作，手机不会显示电脑桌面。
+[下载 NekoDrop](https://github.com/zheznanohana/nekodrop/releases) · **[下载轻点 0.9.0 插件](https://github.com/571941879/nekodrop_qd/releases/download/v0.9.0/local.nekomouse-0.9.0.nekoplugin)** · [查看版本说明](https://github.com/571941879/nekodrop_qd/releases/tag/v0.9.0)
 
 ## 第一次使用
 
-需要 Windows x64、NekoDrop 3.8.2 或更高版本，以及支持低功耗蓝牙外设模式的蓝牙适配器。安装包已包含助手，无需另行下载。首次由你手动启动助手，它会在 NekoDrop 沙盒外运行。
+电脑需运行 Windows x64，蓝牙适配器需支持低功耗蓝牙外设模式。首次使用建议先试「手动接管」，无需安装虚拟屏驱动。
 
-1. 在 NekoDrop 安装并启用「轻点 · 蓝牙鼠标」。本地安装时，在「商店 → 从文件安装」选择 `local.nekomouse-0.9.0.nekoplugin`。
-2. 打开「轻点」，点「复制助手目录」。按 **Win + E** 打开文件资源管理器，按 **Ctrl + L** 选中地址栏，再按 **Ctrl + V** 粘贴并回车。如果未授权写入剪贴板，按页面显示的路径手动打开文件夹即可。
-3. 双击该文件夹里的 `NekoMouse.exe`。助手没有单独的控制窗。插件页自动显示「助手就绪」后，点「开始广播」。可在「后台助手」打开「登录时启动」，下次登录后助手会在后台待机，广播仍需手动开启。
-4. iPhone 需开启「辅助触控」。没有虚拟显示器驱动也能用「手动接管」。按 **Esc** 返回电脑。
+1. **安装 NekoDrop**。在电脑上安装并打开 NekoDrop 3.8.2 或更高版本。已安装的用户可以直接进行下一步。
+2. **安装轻点**。下载上方的 `local.nekomouse-0.9.0.nekoplugin`，在 NekoDrop 中打开「设置 → 商店 → 从文件安装」，选中该文件，再到「插件 → 工具」启用「轻点 · 蓝牙鼠标」。
+3. **启动随包助手**。在 NekoDrop 侧栏打开「轻点 · 蓝牙鼠标」，点「复制助手目录」。按 **Win + E** 打开文件资源管理器，按 **Ctrl + L** 选中地址栏，粘贴路径并回车。若未允许写入剪贴板，可按页面显示的路径手动打开文件夹。
+4. **连接手机**。双击目录里的 `NekoMouse.exe`，它会在 NekoDrop 沙盒外运行。回到轻点页面，看到「助手就绪」后点「开始广播」。在 iPhone 上开启「辅助触控」并配对，iPad 可从蓝牙设置配对。[查看配对步骤](#连接与使用)
+5. **开始控制**。连接后点「手动接管」，按 **Esc** 返回电脑。安装 Amyuni 虚拟显示器驱动后，也可以直接把鼠标滑入虚拟屏，滑回电脑时结束接管。
+
+可选开启「键盘跟随鼠标」或「登录时启动」。登录启动仅让助手在后台待机，仍需在 NekoDrop 中手动开始广播。
 
 ## 更新、卸载和排查
 
@@ -60,8 +61,8 @@
 
 两个进程通过 %LOCALAPPDATA%\nekodrop\plugins\local.nekomouse 下的本地数据文件交换信息。mouse-v1.dat 为 32 字节，保留设置、命令和心跳。mouse-view-v1.dat 为 144 字节，存放供插件显示的设备短名称、计数和状态，后台正常退出会清空状态。开启「键盘跟随鼠标」后，仅在接管鼠标、手机已订阅键盘并显示绿色提示的会话期间安装临时低级键盘钩子，通过加密的蓝牙报告把实体按键发给同一台设备。退出接管时卸载。输入内容不会写入日志、状态文件或剪贴板。
 
-## 构建和验证
+## 构建
 
-在源码目录运行 build.cmd。需要 Visual Studio 2022 C++ 桌面工具、带 C++/WinRT 的 Windows SDK 及 Python 3。编译会生成多尺寸 ICO、PNG、EXE、插件和源码包，并运行离线协议、键盘、鼠标、布局、接管、进程通信与页面测试。运行成品不需要 Python。构建还会在 `build` 中生成当前版本的商店映射文件和 PR 草稿。映射默认指向 `571941879/nekodrop_qd`。重新打包后请使用与新包一起生成的 SHA-256 摘要。
+安装 Visual Studio 2022 的「使用 C++ 的桌面开发」、带 C++/WinRT 的 Windows SDK 和 Python 3。在仓库根目录运行 `build.cmd`，脚本会生成图标、编译程序并打包。运行插件无需安装 Python。
 
-build\display_check.exe --offline 使用模拟鼠标验证跨屏操作。--roundtrip 会实际增减屏幕，使用时应先停止服务。build\probe.exe --wheel 或 build\probe.exe --combo 可在未运行其他鼠标服务时检查加密 GATT 配置，不广播。
+`build` 目录包含插件安装包、便携包、源码包以及商店映射文件和 PR 草稿。映射默认指向 `571941879/nekodrop_qd`。重新打包后请使用与新包一起生成的 SHA-256 摘要。
