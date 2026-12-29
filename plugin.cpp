@@ -1,0 +1,505 @@
+// NPP v3 worker. Only NekoDrop renders controls. The companion runs in the background.
+#include "ipc.h"
+#include <winrt/Windows.Data.Json.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <chrono>
+#include <cstdio>
+#include <iostream>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include <algorithm>
+
+namespace {
+using namespace winrt::Windows::Data::Json;
+using nm::Command;
+using nm::Stage;
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using winrt::hstring;
+
+auto str(const hstring& s) { return JsonValue::CreateStringValue(s); }
+auto flag(bool b) { return JsonValue::CreateBooleanValue(b); }
+JsonObject obj(std::initializer_list<std::pair<hstring, IJsonValue>> fields) {
+    JsonObject result;
+    for (const auto& [k,v] : fields) result.SetNamedValue(k, v);
+    return result;
+}
+JsonArray list(std::initializer_list<JsonObject> items) {
+    JsonArray result;
+    for (const auto& item : items) result.Append(item);
+    return result;
+}
+JsonObject button(const wchar_t* id, const wchar_t* label, bool primary=false, bool disabled=false) {
+    return obj({{L"id",str(id)}, {L"label",str(label)}, {L"ariaLabel",str(label)},
+                {L"primary",flag(primary)}, {L"disabled",flag(disabled)}});
+}
+JsonObject section(const wchar_t* title, const JsonArray& rows) {
+    return obj({{L"title",str(title)}, {L"rows",rows}});
+}
+JsonObject row(const hstring& title, const hstring& hint) {
+    return obj({{L"kind",str(L"row")}, {L"title",str(title)}, {L"hint",str(hint)}});
+}
+// In NekoDrop 3.8.2 a tabs widget draws the buttons only. Keep its caption
+// in the same native settings group and qualify each spoken option.
+void addTabs(JsonArray& rows,const wchar_t* title,std::initializer_list<JsonObject> choices,const wchar_t* hint=L"") {
+    JsonArray buttons;
+    for (const auto& choice : choices) {
+        auto spoken=std::wstring(title)+L"，"+choice.GetNamedString(L"label").c_str();
+        choice.SetNamedValue(L"ariaLabel",str(spoken.c_str()));
+        buttons.Append(choice);
+    }
+    rows.Append(row(title,hint));
+    rows.Append(obj({{L"kind",str(L"tabs")}, {L"title",str(title)}, {L"buttons",buttons}}));
+}
+
+enum class Radio { Checking, Available, Off, Unsupported, Denied, Failed };
+enum class CopyState { Ready, Pending, Copied, Denied, Failed };
+
+// The worker is the same binary the user can launch from Explorer. Never use
+// --data, a page field, a command line or a URL as the source of the path.
+std::wstring assistantFolder() {
+    std::wstring path(32768,L'\0');
+    const DWORD n=GetModuleFileNameW(nullptr,path.data(),DWORD(path.size()));
+    if(!n || n>=path.size()) return {};
+    path.resize(n);
+    if(path.starts_with(L"\\\\?\\")) path.erase(0,4);
+    if(path.size()<4 || !((path[0]>=L'A' && path[0]<=L'Z') || (path[0]>=L'a' && path[0]<=L'z')) ||
+       path[1]!=L':' || path[2]!=L'\\' || path.find_first_of(L"\r\n\t\"")!=path.npos) return {};
+    const auto last=path.rfind(L'\\');
+    if(_wcsicmp(path.c_str()+last+1,L"NekoMouse.exe")) return {};
+    path.resize(std::max<size_t>(last,3));
+    return path;
+}
+
+const std::wstring& packageFolder() {
+    static const auto dir=assistantFolder();
+    return dir;
+}
+const wchar_t* diagnostic(Radio radio) {
+    switch (radio) {
+    case Radio::Checking: return L"正在检查电脑蓝牙…";
+    case Radio::Available: return L"蓝牙已开启，支持低功耗外设。";
+    case Radio::Off: return L"请打开 Windows 蓝牙后重新检测。";
+    case Radio::Unsupported: return L"当前适配器或驱动不支持低功耗蓝牙外设。";
+    case Radio::Denied: return L"请在 NekoDrop 的插件设置中允许蓝牙权限。";
+    default: return L"无法读取电脑蓝牙状态，请重新检测。";
+    }
+}
+struct View {
+    Stage stage;
+    Radio radio;
+    LONG error;
+    int speed, side;
+    bool reverse, mapped, detailsMapped, busy;
+    int format;
+    bool keyboard;
+    nm::Info info;
+    CopyState copy;
+    bool troubleshooting;
+    bool operator==(const View&) const = default;
+
+    bool stopped() const { return stage==Stage::Idle || stage==Stage::Error; }
+    bool canChooseFormat() const { return stopped() && info.online && !keyboard; }
+    bool canSetKeyboard() const { return stopped() && info.online && info.keyboardCapable; }
+    bool typing() const { return stage==Stage::Captured && info.typing; }
+    const wchar_t* releaseLabel() const { return typing()?L"释放键鼠":L"释放鼠标"; }
+    bool canSetLogin() const {
+        return info.online && (info.login || info.revision>=nm::helperRevision) &&
+               stage!=Stage::Captured && stage!=Stage::Stopping;
+    }
+    bool inSetup() const { return mapped && stage==Stage::Offline; }
+    bool canCopy() const { return inSetup() && copy!=CopyState::Pending && !packageFolder().empty(); }
+
+    // Use the same guards for rendering, tray actions and delayed host clicks.
+    bool allows(Command command) const {
+        if (stage == Stage::Offline) return false;
+        switch (command) {
+        case Command::Start: return stopped() && detailsMapped && radio==Radio::Available;
+        case Command::Stop: return stage!=Stage::Idle && stage!=Stage::Stopping;
+        case Command::Release: return stage==Stage::Captured;
+        case Command::Test: return stage==Stage::Ready && radio==Radio::Available && detailsMapped && !info.testing;
+        case Command::Grab: return allows(Command::Test) && info.online;
+        case Command::Quit: return stopped() && (info.online || !detailsMapped);
+        case Command::LoginOn: return canSetLogin() && !info.login;
+        case Command::LoginOff: return canSetLogin() && info.login;
+        default: return false;
+        }
+    }
+
+    const wchar_t* movement() const {
+        if(info.testing) return L"正在测试指针，请留意手机上是否有移动。";
+        if(info.notice==1) return L"手动接管失败。请保持 NekoDrop 在前台，松开鼠标按键后重试。";
+        if(info.notice==3) return L"虚拟屏未就绪，可用手动接管，按 Esc 退出。";
+        if(side==2) return L"虚拟屏已关闭。手动接管后按 Esc 退出。";
+        if(!info.online) return L"滑入虚拟屏即可控制，按 Esc 回电脑。";
+        switch(info.side) {
+        case 0:return L"向右滑入，向左持续推回。按 Esc 退出。";
+        case 1:return L"向左滑入，向右持续推回。按 Esc 退出。";
+        case 3:return L"向下滑入，向上持续推回。按 Esc 退出。";
+        case 4:return L"向上滑入，向下持续推回。按 Esc 退出。";
+        default:return L"正在准备虚拟屏。手动接管后按 Esc 退出。";
+        }
+    }
+    const wchar_t* keyboardHint() const {
+        if (typing()) return L"按键正在发往手机。按 Esc 返回电脑。";
+        if (!info.online) return L"未收到助手详情。请检查是否正在运行旧版助手。";
+        if (!info.keyboardCapable) return L"当前仅支持鼠标。请退出旧版助手，再从插件目录启动新版。";
+        if (!keyboard) return stopped()?L"接管鼠标时临时转发实体按键，绿色提示表示已切到手机。":L"停止服务后可开启。";
+        if (stage==Stage::Ready || stage==Stage::Captured) {
+            if (!info.keyboard) return L"手机尚未连接键盘，键盘留在电脑。请重新连接手机蓝牙。";
+            if (stage==Stage::Captured) return L"未接管键盘，键盘留在电脑。按 Esc 退出后重试。";
+            return L"键盘已连接，接管鼠标时开始输入。按 Esc 返回电脑。";
+        }
+        if (stage==Stage::Suspended || stage==Stage::Multiple || stage==Stage::Stopping)
+            return L"键盘留在电脑。";
+        return L"手机连接键盘后，接管鼠标时按键才会发往手机。按 Esc 返回电脑。";
+    }
+    std::wstring device() const {
+        // Use only a compact display name. Never surface a device path or address.
+        const auto& s=info.target;
+        if(s.empty() || s.size()>28 || s.find_first_of(L":#\\{}")!=s.npos) return L"";
+        if(std::all_of(s.begin(),s.end(),[](wchar_t c){
+            return (c>=L'0'&&c<=L'9') || (c>=L'a'&&c<=L'f') || (c>=L'A'&&c<=L'F') || c==L'-';
+        })) return L"";
+        for(auto c:s) if(c<32 || c==127 || (c>=0x202a && c<=0x202e) || (c>=0x2066 && c<=0x2069)) return L"";
+        return L" · "+s;
+    }
+    JsonObject stats() const {
+        std::wstring heading=info.boot?L"HID Boot":L"HID Report";
+        if(info.motionIntervalMs) heading+=L" · "+std::to_wstring(info.motionIntervalMs)+L" ms";
+        if(!info.boot && (format!=1 || (keyboard && info.keyboardCapable)))
+            heading+=L" · 滚轮 "+std::to_wstring(info.wheelSteps)+L" 格";
+        auto text=L"输入 "+std::to_wstring(info.accepted)+L"   已提交 "+std::to_wstring(info.delivered)+
+            L"   失败 "+std::to_wstring(info.failures)+L"   映射读取 "+std::to_wstring(info.mapReads)+L" 次";
+        return row(heading.c_str(),text.c_str());
+    }
+    JsonObject status() const {
+        if (!mapped) return row(L"无法打开插件数据", L"请检查数据目录的写入权限，然后重试。");
+        switch (stage) {
+        case Stage::Idle: return row(L"助手就绪", info.login || !canSetLogin()?L"开始广播后，在手机或平板上连接。":
+                    L"开始广播后，在手机或平板上连接。下方可开启「登录时启动」。");
+        case Stage::Starting:
+            if(info.recoveries) return row(L"正在恢复蓝牙鼠标",L"等待电脑蓝牙恢复。点「停止服务」可取消重试。");
+            return row(L"正在启动服务", L"等待 Windows 启用蓝牙鼠标。");
+        case Stage::Pairing: return row(L"正在广播", L"等待手机连接。已配对的设备靠近后，请先唤醒屏幕。");
+        case Stage::Ready: return row(((info.keyboard?L"键鼠已连接":L"1 台设备已订阅鼠标输入")+device()).c_str(),movement());
+        case Stage::Captured:
+            if (typing()) return row((L"正在使用键鼠控制"+device()).c_str(),L"键盘已切到手机，按 Esc 返回电脑。");
+            if (keyboard) return row((L"仅鼠标正在控制"+device()).c_str(),L"键盘留在电脑，按 Esc 释放鼠标。");
+            return row((L"正在控制设备"+device()).c_str(),info.manual || side==2 ? L"按 Esc 释放鼠标。" : movement());
+        case Stage::Suspended: return row(L"设备已暂停输入", L"请唤醒设备并检查蓝牙连接。");
+        case Stage::Multiple: return row(L"输入已锁定", L"请断开其他设备，只保留要控制的那一台。");
+        case Stage::Error: {
+            wchar_t text[128]{};
+            swprintf_s(text, L"错误 0x%08lX。请检查蓝牙后重新广播。", DWORD(error));
+            return row(L"蓝牙服务异常", text);
+        }
+        case Stage::Stopping: return row(L"正在停止服务", L"等待蓝牙鼠标断开。");
+        default: return row(L"启动后台助手",L"助手已随插件安装。手动启动后，它会在沙盒外处理蓝牙和键鼠输入。");
+        }
+    }
+
+    JsonArray setup(JsonObject summary) const {
+        const auto& folder=packageFolder();
+        if(!folder.empty()) {
+            const wchar_t* label=copy==CopyState::Pending?L"正在复制…":copy==CopyState::Copied?
+                                 L"再次复制":L"复制助手目录";
+            summary.SetNamedValue(L"buttons",list({button(L"copyFolder",label,true,!canCopy())}));
+        }
+        auto rows=list({summary});
+        if(copy==CopyState::Denied || copy==CopyState::Failed || folder.empty() || troubleshooting) {
+            const auto title=copy==CopyState::Denied?L"未授权写入剪贴板，可手动打开":
+                              copy==CopyState::Failed?L"复制未成功，可手动打开":L"助手目录";
+            const auto fallback=L"NekoDrop 安装目录下的 plugins\\local.nekomouse 文件夹";
+            rows.Append(row(title,!folder.empty() && winrt::to_string(folder).size()<=1024?
+                                      folder.c_str():fallback));
+        }
+        if(!folder.empty() && copy!=CopyState::Denied && copy!=CopyState::Failed)
+            rows.Append(row(copy==CopyState::Copied?L"目录已复制":L"打开助手文件夹",
+                            L"按 Win + E 打开资源管理器，按 Ctrl + L，在地址栏粘贴目录后按回车。"));
+        auto launch=row(L"双击 NekoMouse.exe",L"无需另行下载。助手启动后，此页会自动显示「助手就绪」。");
+        launch.SetNamedValue(L"buttons",list({button(L"help",troubleshooting?L"收起说明":L"启动没反应")}));
+        rows.Append(launch);
+        if(troubleshooting)
+            rows.Append(row(L"检查启动位置",L"助手没有独立窗口。请从插件目录启动，保持轻点启用。若旧助手仍在运行，请先退出旧版。"));
+        return rows;
+    }
+
+    JsonObject page() const {
+        auto summary = status();
+        JsonArray controls;
+        if (stopped())
+            controls.Append(button(L"start",L"开始广播",true,!allows(Command::Start)));
+        if (!mapped) controls.Append(button(L"retryData",L"重试读取",true));
+        if (allows(Command::Grab)) controls.Append(button(L"grab",L"手动接管",true));
+        if (allows(Command::Release)) controls.Append(button(L"release",releaseLabel(),true));
+        if (allows(Command::Stop))
+            controls.Append(button(L"stop",L"停止服务"));
+        if (controls.Size()) summary.SetNamedValue(L"buttons",controls);
+        auto radioInfo = row(L"电脑蓝牙", diagnostic(radio));
+        radioInfo.SetNamedValue(L"buttons",list({button(L"refresh",L"重新检测",false,radio==Radio::Checking)}));
+        auto connection = inSetup()?setup(summary):list({summary});
+        if(mapped && !detailsMapped) {
+            auto retry=row(L"无法读取助手状态",L"请检查数据目录中 mouse-view-v1.dat 的大小和写入权限，再重试。");
+            retry.SetNamedValue(L"buttons",list({button(L"retryData",L"重试读取")}));
+            connection.Append(retry);
+        }
+        if(info.online && info.revision<nm::helperRevision)
+            connection.Append(row(L"旧版助手仍在运行",L"可继续使用已有功能。要切换新版，请停止服务，在下方关闭旧版登录启动并退出助手，再按提示启动新版。"));
+        else if(info.online && info.revision>nm::helperRevision)
+            connection.Append(row(L"后台助手较新",L"建议将轻点插件更新到与助手相同的版本。"));
+        if (stage==Stage::Ready) {
+            auto action = row(L"指针测试",L"iPhone 需开启「辅助触控」。只移动指针，不会点击。");
+            action.SetNamedValue(L"buttons",list({button(L"test",L"测试指针",false,!allows(Command::Test))}));
+            connection.Append(action);
+        }
+        if(radio!=Radio::Denied && info.online && (stage==Stage::Ready || stage==Stage::Captured)) connection.Append(stats());
+        else connection.Append(radioInfo);
+        JsonArray pointer;
+        addTabs(pointer,L"虚拟屏位置",{
+            button(L"right",L"右侧",side==0,!mapped),
+            button(L"left",L"左侧",side==1,!mapped),
+            button(L"off",L"关闭",side==2,!mapped)
+        },info.side==3?L"当前在下方":info.side==4?L"当前在上方":L"");
+        addTabs(pointer,L"指针速度",{
+            button(L"slow",L"慢速",speed==0,!mapped),
+            button(L"normal",L"标准",speed==1,!mapped),
+            button(L"fast",L"快速",speed==2,!mapped)
+        });
+        bool combo=keyboard && info.keyboardCapable;
+        auto formatHint=!info.online?L"需启动新版后台助手":info.boot?L"Boot 通道无滚轮":
+                        combo?L"键鼠模式使用滚轮格式，关闭键盘后恢复原选择。":
+                        !canChooseFormat()?L"停止服务后可切换":format==1?L"精简模式无滚轮":L"";
+        const int activeFormat=combo?0:format;
+        if (stage!=Stage::Offline) addTabs(pointer,L"报告格式",{
+            button(L"wheel",L"滚轮",activeFormat==0,!canChooseFormat()),
+            button(L"basic",L"精简",activeFormat==1,!canChooseFormat()),
+            button(L"wide",L"16 位",activeFormat==2,!canChooseFormat()),
+            button(L"narrow",L"8 位",activeFormat==3,!canChooseFormat())
+        },formatHint);
+        pointer.Append(obj({{L"kind",str(L"switch")}, {L"id",str(L"reverse")}, {L"title",str(L"反向滚动")},
+                            {L"ariaLabel",str(L"反向滚动")}, {L"checked",flag(reverse)}, {L"disabled",flag(!mapped)}}));
+        auto keys=list({obj({{L"kind",str(L"switch")},{L"id",str(L"keyboard")},{L"title",str(L"键盘跟随鼠标")},
+            {L"ariaLabel",str(L"键盘跟随鼠标")},{L"hint",str(keyboardHint())},
+            {L"checked",flag(keyboard)},{L"disabled",flag(!canSetKeyboard())}})});
+        if(keyboard && info.keyboardCapable)
+            keys.Append(row(L"中文输入",L"在 iPhone 或 iPad 上切换输入法和选字。"));
+        auto loginHint=info.online && info.revision<nm::helperRevision && !info.login?L"请先切换到插件自带的新版助手。":
+                      info.notice==4?L"已有同名启动项。请在旧助手中关闭登录启动，或检查启动文件夹。":
+                      info.notice==2?L"未能更改登录启动项。请检查启动文件夹。":
+                      L"登录后在后台待机，不自动广播。";
+        auto assistant=list({obj({{L"kind",str(L"switch")},{L"id",str(L"login")},{L"title",str(L"登录时启动")},
+            {L"hint",str(loginHint)},{L"ariaLabel",str(L"登录时启动后台助手")},
+            {L"checked",flag(info.login)},{L"disabled",flag(!canSetLogin())}})});
+        if(allows(Command::Quit)){
+            auto quit=row(L"退出后台助手",L"更新或卸载前请退出助手。卸载前还需关闭登录启动。");
+            quit.SetNamedValue(L"buttons",list({button(L"exit",L"退出助手")}));
+            assistant.Append(quit);
+        }
+        auto sections = list({section(stage==Stage::Offline?L"开始使用":L"连接",connection)});
+        if (mapped) sections.Append(section(L"鼠标",pointer));
+        if (stage!=Stage::Offline) {
+            sections.Append(section(L"键盘",keys));
+            sections.Append(section(L"后台助手",assistant));
+        }
+        if (stage==Stage::Idle || stage==Stage::Pairing) {
+            sections.Append(section(L"首次配对",list({
+                row(L"iPhone", L"在「设置 → 辅助功能 → 触控」打开「辅助触控」，进入「设备 → 蓝牙设备」选择电脑。"),
+                row(L"iPad", L"在「设置 → 蓝牙」中选择电脑。")
+            })));
+        }
+        auto document = obj({{L"schema",str(L"nekopage/1")}, {L"route",str(L"home")},
+                             {L"icon",str(L"phone")}, {L"sections",sections}});
+        if (busy) document.SetNamedValue(L"message",str(detailsMapped?L"助手未响应或仍在处理上次操作，请稍后重试。":
+                                                          L"重试失败。请检查数据目录是否可写，原有文件已保留。"));
+        return document;
+    }
+
+    JsonArray menu() const {
+        JsonArray items;
+        auto add = [&](Command command, const wchar_t* id, const wchar_t* label) {
+            if (allows(command)) items.Append(obj({{L"id",str(id)}, {L"label",str(label)}}));
+        };
+        add(Command::Start,L"start",L"开始广播");
+        add(Command::Release,L"release",releaseLabel());
+        add(Command::Stop,L"stop",L"停止服务");
+        return items;
+    }
+};
+
+class Worker {
+    nm::Link link;
+    const std::wstring dataDir;
+    std::optional<View> shown;
+    hstring menuJson;
+    Radio radio = Radio::Checking;
+    CopyState copy=CopyState::Ready;
+    unsigned seq=0, probeSeq=0, copySeq=0;
+    Clock::time_point deadline{}, busyUntil{}, copyDeadline{};
+    bool configured=false, troubleshooting=false;
+
+    unsigned call(const wchar_t* name, JsonObject message) {
+        message.SetNamedValue(L"call", str(name));
+        message.SetNamedValue(L"seq", JsonValue::CreateNumberValue(++seq));
+        std::cout << winrt::to_string(message.Stringify()) << std::endl;
+        return seq;
+    }
+    void probe() {
+        radio = Radio::Checking;
+        deadline = Clock::now()+8s;
+        probeSeq = call(L"bluetooth_info",JsonObject{});
+    }
+    View snapshot() const {
+        auto stage=link.status();
+        return {stage,radio,link.error(),link.speed(),link.side(),link.reverse(),link.mapped(),link.detailsMapped(),
+                Clock::now()<busyUntil,link.format(),link.keyboard(),stage==Stage::Offline ? nm::Info{} : link.info(),
+                copy,troubleshooting};
+    }
+    void reply(const JsonObject& msg) {
+        auto ok = msg.GetNamedBoolean(L"ok",false);
+        if (copySeq && msg.GetNamedNumber(L"seq",-1)==copySeq) {
+            copySeq=0;
+            const auto error=msg.GetNamedString(L"error",L"");
+            copy=ok?CopyState::Copied:std::wstring_view(error).find(L"permission")!=std::wstring_view::npos?
+                CopyState::Denied:CopyState::Failed;
+            return;
+        }
+        if (!probeSeq || msg.GetNamedNumber(L"seq",-1)!=probeSeq) {
+            if (!ok) std::cerr << "NekoDrop rejected a UI call. Check ui-bar and ui-menu permissions.\n";
+            return;
+        }
+        probeSeq = 0;
+        if (!ok) {
+            auto error = msg.GetNamedString(L"error",L"");
+            std::wstring_view err{error};
+            radio = err.find(L"permission")!=err.npos ? Radio::Denied : Radio::Failed;
+        } else if (!msg.GetNamedBoolean(L"on",false)) radio = Radio::Off;
+        else if (!msg.GetNamedBoolean(L"server",false) || !msg.GetNamedBoolean(L"le",false))
+            radio = Radio::Unsupported;
+        else radio = Radio::Available;
+    }
+    void action(const JsonObject& msg) {
+        auto source = msg.GetNamedString(L"source",L"");
+        bool page = source==L"page" && msg.GetNamedString(L"route",L"")==L"home";
+        if (!page && source!=L"tray") return;
+        auto id = msg.GetNamedString(L"id",L"");
+        const auto view = snapshot();
+        auto send=[&](Command cmd) { busyUntil=link.send(cmd)?Clock::time_point{}:Clock::now()+2s; };
+        if (page && id==L"refresh" && !probeSeq &&
+            !(view.info.online && (view.stage==Stage::Ready || view.stage==Stage::Captured))) probe();
+        else if(page && id==L"copyFolder" && shown && shown->canCopy() && view.canCopy()) {
+            copy=CopyState::Pending;
+            copyDeadline=Clock::now()+5s;
+            copySeq=call(L"clipboard",obj({{L"text",str(packageFolder().c_str())}}));
+        }
+        else if(page && id==L"help" && shown && shown->inSetup() && view.inSetup())
+            troubleshooting=!troubleshooting;
+        else if(page && id==L"retryData" && !view.detailsMapped && shown && !shown->detailsMapped) {
+            if(!link.mapped()) link.open(dataDir,true);
+            else link.attachInfo(dataDir);
+            busyUntil=link.detailsMapped()?Clock::time_point{}:Clock::now()+2s;
+        }
+        else if (page && (id==L"right" || id==L"left" || id==L"off")) {
+            int next=id==L"right" ? 0 : id==L"left" ? 1 : 2;
+            link.side(next);
+            if(next<2 && link.side()==next && view.info.online && view.info.side!=next &&
+               (view.stage==Stage::Ready || view.stage==Stage::Captured)) send(Command::Reposition);
+        }
+        else if(page && id==L"keyboard" && view.canSetKeyboard() && shown && shown->canSetKeyboard() &&
+                msg.HasKey(L"checked") && msg.GetNamedValue(L"checked").ValueType()==JsonValueType::Boolean)
+            link.keyboard(msg.GetNamedBoolean(L"checked"));
+        else if(page && view.canChooseFormat() && shown && shown->canChooseFormat() &&
+            (id==L"wheel" || id==L"basic" || id==L"wide" || id==L"narrow"))
+            link.format(id==L"wheel" ? 0 : id==L"basic" ? 1 : id==L"wide" ? 2 : 3);
+        else if (page && (id==L"slow" || id==L"normal" || id==L"fast"))
+            link.settings(id==L"slow" ? 0 : id==L"fast" ? 2 : 1, view.reverse);
+        else if (page && id==L"reverse")
+            link.settings(view.speed, msg.GetNamedBoolean(L"checked",view.reverse));
+        else {
+            Command cmd = Command::None;
+            if (id==L"start") cmd=Command::Start;
+            if (id==L"stop") cmd=Command::Stop;
+            if (id==L"release") cmd=Command::Release;
+            if (page && id==L"test") cmd=Command::Test;
+            if (page && id==L"grab") cmd=Command::Grab;
+            if (page && id==L"exit") cmd=Command::Quit;
+            if (page && id==L"login" && msg.HasKey(L"checked") &&
+                msg.GetNamedValue(L"checked").ValueType()==JsonValueType::Boolean)
+                cmd=msg.GetNamedBoolean(L"checked") ? Command::LoginOn:Command::LoginOff;
+            if (view.allows(cmd) && shown && shown->allows(cmd)) send(cmd);
+        }
+    }
+public:
+    explicit Worker(const std::wstring& data):dataDir(data) { link.open(dataDir,true); }
+    void tick() {
+        link.heartbeat();
+        if (!configured) return;
+        if (probeSeq && Clock::now()>deadline) { probeSeq=0; radio=Radio::Failed; }
+        if (link.status()!=Stage::Offline) {
+            copySeq=0;
+            copy=CopyState::Ready;
+            troubleshooting=false;
+        } else if (copySeq && Clock::now()>copyDeadline) {
+            copySeq=0;
+            copy=CopyState::Failed;
+        }
+        auto current = snapshot();
+        // A fast restart after permission changes may keep the same helper
+        // alive across worker heartbeats. Stop even if the page did not change.
+        if(radio==Radio::Denied && !current.stopped() && current.allows(Command::Stop))
+            link.send(Command::Stop);
+        if (current==shown) return;
+        call(L"set_page",obj({{L"page",current.page()}}));
+        auto tray = current.menu();
+        auto json = tray.Stringify();
+        if (json != menuJson) {
+            call(L"set_menu",obj({{L"tray",tray},{L"peer",JsonArray{}}}));
+            menuJson = json;
+        }
+        shown = current;
+    }
+    bool receive(const std::string& line) {
+        JsonObject msg{nullptr};
+        if (!JsonObject::TryParse(winrt::to_hstring(line),msg)) return true;
+        auto type = msg.GetNamedString(L"do",L"");
+        if (type==L"quit") return false;
+        if (type==L"config" && !configured) { configured=true; probe(); }
+        else if (configured && type==L"reply") reply(msg);
+        else if (configured && type==L"ui_action") action(msg);
+        tick();
+        return true;
+    }
+};
+}
+
+int runPlugin(int argc, wchar_t** argv) {
+    try {
+        winrt::init_apartment();
+        std::wstring data;
+        for (int i=1; i+1<argc; i+=2) if (std::wstring_view(argv[i])==L"--data") data=argv[i+1];
+        Worker worker(data);
+        std::mutex guard;
+        // stdin blocks even while the host UI is hidden. Keep IPC alive and publish only changes.
+        std::jthread heartbeat([&](std::stop_token stop) {
+            winrt::init_apartment();
+            while (!stop.stop_requested()) {
+                std::this_thread::sleep_for(250ms);
+                if (stop.stop_requested()) break;
+                std::lock_guard lock(guard);
+                try { worker.tick(); }
+                catch (const winrt::hresult_error&) { std::cerr << "Failed to update status.\n"; }
+            }
+        });
+        std::string line;
+        while (std::getline(std::cin,line)) {
+            std::lock_guard lock(guard);
+            try { if (!worker.receive(line)) break; }
+            catch (const winrt::hresult_error&) { std::cerr << "Invalid NPP message.\n"; }
+        }
+        return 0;
+    } catch (...) {
+        std::cerr << "Could not start the Neko Mouse worker.\n";
+        return 1;
+    }
+}

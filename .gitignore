@@ -1,0 +1,19 @@
+# Generated files and machine-local state
+/build/
+/outputs/
+.vs/
+.vscode/
+.codegraph/
+__pycache__/
+*.py[cod]
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.res
+*.log
+*.dat
+*.nekoplugin
+*.zip
+.env
+.env.*

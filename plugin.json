@@ -1,0 +1,30 @@
+{
+  "api": 3,
+  "id": "local.nekomouse",
+  "name": {
+    "zh": "轻点 · 蓝牙鼠标",
+    "en": "Neko Mouse"
+  },
+  "description": {
+    "zh": "用电脑键鼠控制 iPhone 或 iPad，按 Esc 返回。首次使用请按页面提示，在插件目录双击自带的 NekoMouse.exe 启动沙盒外助手。iPhone 需开启辅助触控。手动接管无需虚拟屏，自动跨屏需 Amyuni 驱动。",
+    "en": "Control an iPhone or iPad with your mouse and optional keyboard. Press Esc to return. Run the included NekoMouse.exe outside the sandbox from the plugin folder. iPhone requires AssistiveTouch. Automatic switching requires the Amyuni driver."
+  },
+  "version": "0.9.0",
+  "minNekodrop": "3.8.2",
+  "kind": "integration",
+  "category": "tool",
+  "entry": {
+    "type": "exe",
+    "program": "NekoMouse.exe",
+    "args": []
+  },
+  "permissions": [
+    "ui-bar",
+    "ui-menu",
+    "bluetooth",
+    "clipboard"
+  ],
+  "firewall": [],
+  "settings": [],
+  "publisher": "Neko Mouse"
+}

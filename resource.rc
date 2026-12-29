@@ -1,0 +1,28 @@
+#include <windows.h>
+#pragma code_page(65001)
+1 ICON "mouse.ico"
+1 VERSIONINFO
+ FILEVERSION 0,9,0,0
+ PRODUCTVERSION 0,9,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "080404b0"
+  BEGIN
+    VALUE "FileDescription", "轻点 · 蓝牙鼠标"
+    VALUE "FileVersion", "0.9.0"
+    VALUE "ProductName", "Neko Mouse"
+    VALUE "ProductVersion", "0.9.0"
+    VALUE "OriginalFilename", "NekoMouse.exe"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x804, 1200
+ END
+END
