@@ -2,7 +2,7 @@
 
 **轻点是一款需要配合 [NekoDrop](https://github.com/zheznanohana/nekodrop) 使用的 Windows 插件。** 在 NekoDrop 中安装并启用轻点后，就能用电脑的鼠标和键盘通过蓝牙控制 iPhone 或 iPad。
 
-[下载 NekoDrop](https://github.com/zheznanohana/nekodrop/releases) · **[下载轻点 0.9.0 插件](https://github.com/571941879/nekodrop_qd/releases/download/v0.9.0/local.nekomouse-0.9.0.nekoplugin)** · [查看版本说明](https://github.com/571941879/nekodrop_qd/releases/tag/v0.9.0)
+[下载 NekoDrop](https://github.com/zheznanohana/nekodrop/releases) · **[下载轻点 0.9.0 插件](https://github.com/mdufu/nekodrop_qd/releases/download/v0.9.0/local.nekomouse-0.9.0.nekoplugin)** · [查看版本说明](https://github.com/mdufu/nekodrop_qd/releases/tag/v0.9.0)
 
 ## 第一次使用
 
@@ -65,4 +65,4 @@
 
 安装 Visual Studio 2022 的「使用 C++ 的桌面开发」、带 C++/WinRT 的 Windows SDK 和 Python 3。在仓库根目录运行 `build.cmd`，脚本会生成图标、编译程序并打包。运行插件无需安装 Python。
 
-`build` 目录包含插件安装包、便携包、源码包以及商店映射文件和 PR 草稿。映射默认指向 `571941879/nekodrop_qd`。重新打包后请使用与新包一起生成的 SHA-256 摘要。
+`build` 目录包含插件安装包、便携包、源码包以及商店映射文件和 PR 草稿。映射默认指向 `mdufu/nekodrop_qd`。重新打包后请使用与新包一起生成的 SHA-256 摘要。

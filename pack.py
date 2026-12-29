@@ -37,7 +37,7 @@ for package, members in (
     print(package.name, hashlib.sha256(package.read_bytes()).hexdigest())
 
 mapping = {
-    "repo": "571941879/nekodrop_qd",
+    "repo": "mdufu/nekodrop_qd",
     "tag": f"v{version}",
     "asset": plugin.name,
     "sha256": hashlib.sha256(plugin.read_bytes()).hexdigest(),
