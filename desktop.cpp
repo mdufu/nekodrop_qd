@@ -13,6 +13,20 @@ namespace {
 using namespace nm;
 constexpr wchar_t className[]=L"NekoMouse.Background.1";
 
+// A login task can run while Windows is still showing its lock screen.
+bool sessionUnlocked() {
+    LPWSTR raw=nullptr;
+    DWORD bytes=0;
+    if(!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,WTS_CURRENT_SESSION,
+                                   WTSSessionInfoEx,&raw,&bytes)) return false;
+    const auto* info=reinterpret_cast<const WTSINFOEXW*>(raw);
+    const bool active=info && bytes>=sizeof(*info) && info->Level==1 &&
+        info->Data.WTSInfoExLevel1.SessionState==WTSActive &&
+        info->Data.WTSInfoExLevel1.SessionFlags==WTS_SESSIONSTATE_UNLOCK;
+    WTSFreeMemory(raw);
+    return active;
+}
+
 std::wstring dataDir() {
     wchar_t local[32768]{};
     DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",local,DWORD(std::size(local)));
@@ -68,6 +82,9 @@ class Background {
     void command(Command c) {
         auto s=engine.state();
         switch(c) {
+        case Command::AutoStart:
+            if(s.stage!=Stage::Idle || !link.autoReady() || !sessionUnlocked()) break;
+            [[fallthrough]];
         case Command::Start:
             if(s.stage==Stage::Idle || s.stage==Stage::Error) {
                 combo=link.keyboard();
@@ -147,8 +164,11 @@ class Background {
             i.motionIntervalMs=state.motionIntervalMs;i.mapReads=state.mapReads;
             i.recoveries=state.recoveries;
             if(screen.mode==screen::Mode::On) i.side=screen.side;
-            if(now<until) i.notice=notice;
-            else if(screen.mode==screen::Mode::Lost || screen.mode==screen::Mode::Conflict ||
+            if(state.stage==Stage::Idle && link.autoReady() && !sessionUnlocked())
+                i.notice=noticeSessionUnavailable;
+            else if(now<until) i.notice=notice;
+            else if(screen.mode==screen::Mode::Conflict) i.notice=5;
+            else if(screen.mode==screen::Mode::Lost ||
                     screen.mode==screen::Mode::Failed) i.notice=3;
             if(connected || state.stage==Stage::Suspended) i.target=state.target;
             link.publishInfo(i);

@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include "taskbar.h"
 #include "amy_identity.h"
+#include "display_claim.h"
 #include "extension.h"
 
 namespace nm::screen {
@@ -265,12 +266,38 @@ class Manager {
     State current;
     std::wstring owned, child;
     bool plugged=false;
+    DisplayClaim claim;
+    ULONGLONG attachedAt=0;
     extension::Gate gate;
     RECT lastRect{};
     int lastSide=2;
     taskbar::Refresh refresh;
     std::thread worker;
     State fail(Mode m, DWORD ec=0) const { return State{m,ec,2,{},{}}; }
+    bool sameAttachment() const {
+        return !attachedAt || attachmentTime(child)==attachedAt;
+    }
+    // Reuse a monitor left alive when an updater terminated the helper.
+    // Do not move any screen, change projection, or adopt an unmarked one.
+    State recover(const std::vector<Output>& list,int side) {
+        auto x=single(list);
+        if(!x) return fail(Mode::Conflict);
+        auto previous=layout(list,x->name,x->child,side);
+        if(previous.mode!=Mode::On) return fail(Mode::Conflict);
+        auto stamp=attachmentTime(x->child);
+        auto proof=DisplayClaim::value(x->name,x->child,stamp);
+        if(!claim.matches(proof)) return fail(Mode::Conflict);
+        Sleep(160);
+        auto confirmed=layout(outputs(),x->name,x->child,side);
+        if(confirmed!=previous || attachmentTime(x->child)!=stamp || !claim.matches(proof))
+            return fail(Mode::Conflict);
+        owned=x->name;
+        child=x->child;
+        attachedAt=stamp;
+        plugged=true;
+        gate.reset();
+        return confirmed;
+    }
     bool matches(const Output& x) const {
         return !x.primary && x.name==owned && (child.empty() || x.child==child);
     }
@@ -278,7 +305,7 @@ class Manager {
     // transition of the same monitor. An unrelated clone never grants ownership.
     bool extend(const std::vector<Output>& list,int side) {
         auto panel=mirroredPanel(list,child);
-        if(!plugged || !panel) return false;
+        if(!plugged || !panel || !sameAttachment()) return false;
         auto real=panel->child;
         real.erase(real.find(child),child.size());
         std::vector<std::wstring> adapters;
@@ -291,8 +318,9 @@ class Manager {
             std::lock_guard guard(lock);
             if(done || wanted==2) return false;
         }
-        if(plan->apply(false)!=ERROR_SUCCESS) return false;
+        if(!sameAttachment() || plan->apply(false)!=ERROR_SUCCESS) return false;
         owned=plan->owner;
+        if(attachedAt) claim.record(DisplayClaim::value(owned,child,attachedAt));
         refresh.changed(GetTickCount64());
         return true;
     }
@@ -304,7 +332,9 @@ class Manager {
         auto x=single(list);
         bool mirrored=!child.empty() && mirroredChild(list)==child;
         if(amyCount(list)>0 && !mirrored && (!x || !matches(*x))) return false;
-        if ((x || mirrored) && request(false)!=ERROR_SUCCESS) return false;
+        if ((x || mirrored) && (!sameAttachment() || request(false)!=ERROR_SUCCESS)) return false;
+        claim.clear();
+        attachedAt=0;
         plugged=false;
         gate.reset();
         owned.clear(); child.clear();
@@ -314,8 +344,9 @@ class Manager {
     }
     State open(int side,bool explicitChoice) {
         auto base=outputs();
-        if(amyCount(base)>0) return fail(Mode::Conflict);
+        if(amyCount(base)>0) return recover(base,side);
         if(!neighbor(base,side)) return fail(Mode::Failed,ERROR_BAD_CONFIGURATION);
+        claim.clear();
         auto error=request(true);
         if(error) return fail(Mode::Failed,error);
         plugged=true;
@@ -342,10 +373,13 @@ class Manager {
                 child=x->child;
             }
             if(x->active && !child.empty()) {
+                attachedAt=attachmentTime(child);
                 refresh.changed(GetTickCount64());
                 auto observed=layout(list,owned,child,side);
-                if(keepInitialLayout(observed,explicitChoice)) return observed;
-                return position(side);
+                auto result=keepInitialLayout(observed,explicitChoice)?observed:position(side);
+                if(result.mode==Mode::On && attachedAt && sameAttachment())
+                    claim.record(DisplayClaim::value(owned,child,attachedAt));
+                return result;
             }
         }
         return fail(Mode::Failed,ERROR_TIMEOUT);
@@ -354,7 +388,7 @@ class Manager {
         auto list=outputs();
         auto x=single(list);
         auto anchor=neighbor(list,side);
-        if(!x || !matches(*x) || !anchor || !x->active) return fail(Mode::Lost);
+        if(!x || !matches(*x) || !anchor || !x->active || !sameAttachment()) return fail(Mode::Lost);
         if(!place(*x,*anchor,side)) return fail(Mode::Failed,ERROR_BAD_CONFIGURATION);
         for(int i=0;i<30;i++) {
             State v=verify(side);
@@ -367,7 +401,7 @@ class Manager {
         return fail(Mode::Failed,ERROR_BAD_CONFIGURATION);
     }
     State verify(int side) const {
-        return layout(outputs(),owned,child,side);
+        return sameAttachment()?layout(outputs(),owned,child,side):fail(Mode::Lost);
     }
     void run() {
         std::unique_lock lk(lock);
@@ -390,7 +424,7 @@ class Manager {
                 State next;
                 if(watch) {
                     auto list=outputs();
-                    next=layout(list,owned,child,applied);
+                    next=sameAttachment()?layout(list,owned,child,applied):fail(Mode::Lost);
                     if(current.mode==Mode::On) {
                         lastSide=current.side;
                         lastRect=current.rect;

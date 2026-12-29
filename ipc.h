@@ -12,10 +12,11 @@ namespace nm {
 enum class Stage : LONG { Offline=0, Idle=1, Starting=2, Pairing=3, Ready=4, Captured=5,
                           Suspended=6, Multiple=7, Error=8, Stopping=9 };
 enum class Command : LONG { None=0, Show=1, Start=2, Stop=3, Release=4, Test=5,
-                            Grab=6, LoginOn=7, LoginOff=8, Quit=9, Reposition=10 };
+                            Grab=6, LoginOn=7, LoginOff=8, Quit=9, Reposition=10, AutoStart=11 };
 // Detail.flags bits 8..15 were zero through 0.8.1. Bump this revision only
 // when the helper and the installed page should be updated together.
-inline constexpr unsigned helperRevision=1;
+inline constexpr unsigned helperRevision=2;
+inline constexpr unsigned noticeSessionUnavailable=6;
 struct Info {
     bool online=false,login=false,testing=false,boot=false,manual=false;
     int side=2;
@@ -30,6 +31,7 @@ struct Info {
 // A small per-user file in the plugin's --data directory. No mouse data, identifiers,
 // strings, paths, or executable commands pass through it. One writer per heartbeat.
 class Link {
+    static constexpr LONG autoBit=1<<8, pausedBit=1<<9;
     struct alignas(8) Shared {
         LONG64 worker, gui;
         LONG cmd, stage, error, prefs;
@@ -181,7 +183,7 @@ public:
     Command take() {
         if (!p || worker) return Command::None;
         auto val = InterlockedExchange(&p->cmd,0);
-        return workerAlive() && val>=1 && val<=10 ? Command(val) : Command::None;
+        return workerAlive() && val>=1 && val<=LONG(Command::AutoStart) ? Command(val) : Command::None;
     }
     int speed() const {
         LONG val = p ? (read(&p->prefs)&3) : 0;
@@ -205,6 +207,12 @@ public:
     void format(int value) {if(value>=0 && value<=3) updatePrefs(96,value<<5);}
     bool keyboard() const {return p && (read(&p->prefs)&128)!=0;}
     void keyboard(bool value) {updatePrefs(128,value?128:0);}
+    // Persist a user's Stop independently of worker restarts and automatic shutdowns.
+    bool autoBroadcast() const {return p && (read(&p->prefs)&autoBit)!=0;}
+    bool paused() const {return p && (read(&p->prefs)&pausedBit)!=0;}
+    bool autoReady() const {return p && (read(&p->prefs)&(autoBit|pausedBit))==autoBit;}
+    void autoBroadcast(bool on) {updatePrefs(autoBit|pausedBit,on?autoBit:0);}
+    void pauseAuto(bool on) {updatePrefs(pausedBit,on?pausedBit:0);}
     void settings(int speed, bool reverse) {
         if (speed>=0 && speed<=2) updatePrefs(7,(speed+1)|(reverse?4:0));
     }

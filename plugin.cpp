@@ -93,7 +93,7 @@ struct View {
     int speed, side;
     bool reverse, mapped, detailsMapped, busy;
     int format;
-    bool keyboard;
+    bool keyboard,autoBroadcast,paused;
     nm::Info info;
     CopyState copy;
     bool troubleshooting;
@@ -106,6 +106,10 @@ struct View {
     const wchar_t* releaseLabel() const { return typing()?L"释放键鼠":L"释放鼠标"; }
     bool canSetLogin() const {
         return info.online && (info.login || info.revision>=nm::helperRevision) &&
+               stage!=Stage::Captured && stage!=Stage::Stopping;
+    }
+    bool canSetAuto() const {
+        return info.online && info.revision==nm::helperRevision &&
                stage!=Stage::Captured && stage!=Stage::Stopping;
     }
     bool inSetup() const { return mapped && stage==Stage::Offline; }
@@ -130,6 +134,7 @@ struct View {
     const wchar_t* movement() const {
         if(info.testing) return L"正在测试指针，请留意手机上是否有移动。";
         if(info.notice==1) return L"手动接管失败。请保持 NekoDrop 在前台，松开鼠标按键后重试。";
+        if(info.notice==5) return L"已检测到其他或无法核实的虚拟屏。可用「手动接管」，按 Esc 退出。";
         if(info.notice==3) return L"虚拟屏未就绪，可用手动接管，按 Esc 退出。";
         if(side==2) return L"虚拟屏已关闭。手动接管后按 Esc 退出。";
         if(!info.online) return L"滑入虚拟屏即可控制，按 Esc 回电脑。";
@@ -177,7 +182,12 @@ struct View {
     JsonObject status() const {
         if (!mapped) return row(L"无法打开插件数据", L"请检查数据目录的写入权限，然后重试。");
         switch (stage) {
-        case Stage::Idle: return row(L"助手就绪", info.login || !canSetLogin()?L"开始广播后，在手机或平板上连接。":
+        case Stage::Idle:
+            if(autoBroadcast && paused)
+                return row(L"自动广播已暂停",L"点「开始广播」恢复。重启后也会保留暂停状态。");
+            if(autoBroadcast && info.notice==nm::noticeSessionUnavailable)
+                return row(L"等待 Windows 解锁",L"确认当前会话已解锁后才能自动广播。");
+            return row(L"助手就绪", info.login || !canSetLogin()?L"开始广播后，在手机或平板上连接。":
                     L"开始广播后，在手机或平板上连接。下方可开启「登录时启动」。");
         case Stage::Starting:
             if(info.recoveries) return row(L"正在恢复蓝牙鼠标",L"等待电脑蓝牙恢复。点「停止服务」可取消重试。");
@@ -218,7 +228,7 @@ struct View {
         if(!folder.empty() && copy!=CopyState::Denied && copy!=CopyState::Failed)
             rows.Append(row(copy==CopyState::Copied?L"目录已复制":L"打开助手文件夹",
                             L"按 Win + E 打开资源管理器，按 Ctrl + L，在地址栏粘贴目录后按回车。"));
-        auto launch=row(L"双击 NekoMouse.exe",L"无需另行下载。助手启动后，此页会自动显示「助手就绪」。");
+        auto launch=row(L"双击 NekoMouse.exe",L"助手启动后，可在本页开启「登录时启动」和「自动广播」。");
         launch.SetNamedValue(L"buttons",list({button(L"help",troubleshooting?L"收起说明":L"启动没反应")}));
         rows.Append(launch);
         if(troubleshooting)
@@ -288,10 +298,15 @@ struct View {
         auto loginHint=info.online && info.revision<nm::helperRevision && !info.login?L"请先切换到插件自带的新版助手。":
                       info.notice==4?L"已有同名启动项。请在旧助手中关闭登录启动，或检查启动文件夹。":
                       info.notice==2?L"未能更改登录启动项。请检查启动文件夹。":
-                      L"登录后在后台待机，不自动广播。";
+                      L"登录 Windows 后启动助手，等待 NekoDrop 启用轻点。";
         auto assistant=list({obj({{L"kind",str(L"switch")},{L"id",str(L"login")},{L"title",str(L"登录时启动")},
             {L"hint",str(loginHint)},{L"ariaLabel",str(L"登录时启动后台助手")},
             {L"checked",flag(info.login)},{L"disabled",flag(!canSetLogin())}})});
+        auto autoHint=autoBroadcast && paused?L"已暂停。点「开始广播」恢复自动广播。":
+                      L"助手和插件就绪后开始广播。手动停止后保持暂停。";
+        assistant.Append(obj({{L"kind",str(L"switch")},{L"id",str(L"autoBroadcast")},
+            {L"title",str(L"自动广播")},{L"ariaLabel",str(L"轻点启用后自动广播")},
+            {L"hint",str(autoHint)},{L"checked",flag(autoBroadcast)},{L"disabled",flag(!canSetAuto())}}));
         if(allows(Command::Quit)){
             auto quit=row(L"退出后台助手",L"更新或卸载前请退出助手。卸载前还需关闭登录启动。");
             quit.SetNamedValue(L"buttons",list({button(L"exit",L"退出助手")}));
@@ -337,7 +352,9 @@ class Worker {
     CopyState copy=CopyState::Ready;
     unsigned seq=0, probeSeq=0, copySeq=0;
     Clock::time_point deadline{}, busyUntil{}, copyDeadline{};
-    bool configured=false, troubleshooting=false;
+    bool configured=false, troubleshooting=false,autoHandled=false;
+    unsigned radioRetries=0;
+    Clock::time_point lastProbe{};
 
     unsigned call(const wchar_t* name, JsonObject message) {
         message.SetNamedValue(L"call", str(name));
@@ -347,14 +364,41 @@ class Worker {
     }
     void probe() {
         radio = Radio::Checking;
-        deadline = Clock::now()+8s;
+        lastProbe=Clock::now();
+        deadline = lastProbe+8s;
         probeSeq = call(L"bluetooth_info",JsonObject{});
     }
     View snapshot() const {
         auto stage=link.status();
         return {stage,radio,link.error(),link.speed(),link.side(),link.reverse(),link.mapped(),link.detailsMapped(),
-                Clock::now()<busyUntil,link.format(),link.keyboard(),stage==Stage::Offline ? nm::Info{} : link.info(),
+                Clock::now()<busyUntil,link.format(),link.keyboard(),link.autoBroadcast(),link.paused(),
+                stage==Stage::Offline ? nm::Info{} : link.info(),
                 copy,troubleshooting};
+    }
+    void autoStart(const View& v) {
+        // One attempt per attachment. Never restart a service stopped by a lock,
+        // suspend or an engine error in this session.
+        if(!v.autoBroadcast || v.paused || v.stage==Stage::Offline) {
+            autoHandled=false;
+            radioRetries=0;
+            return;
+        }
+        if(autoHandled || v.stage==Stage::Stopping) return;
+        if(v.stage!=Stage::Idle) {autoHandled=true;return;}
+        if(!v.canSetAuto() || v.info.notice==nm::noticeSessionUnavailable ||
+           probeSeq || radio==Radio::Denied) return;
+        // At sign-in the Bluetooth adapter can appear after the plugin.
+        if(radio!=Radio::Available) {
+            constexpr auto delays=std::array{2s,5s,10s,15s};
+            if(radioRetries<delays.size() && Clock::now()-lastProbe>=delays[radioRetries]) {
+                ++radioRetries;
+                probe();
+            }
+            return;
+        }
+        if(Clock::now()-lastProbe>30s) {probe();return;}
+        if(v.allows(Command::Start) && link.autoReady())
+            autoHandled=link.send(Command::AutoStart);
     }
     void reply(const JsonObject& msg) {
         auto ok = msg.GetNamedBoolean(L"ok",false);
@@ -385,7 +429,11 @@ class Worker {
         if (!page && source!=L"tray") return;
         auto id = msg.GetNamedString(L"id",L"");
         const auto view = snapshot();
-        auto send=[&](Command cmd) { busyUntil=link.send(cmd)?Clock::time_point{}:Clock::now()+2s; };
+        auto send=[&](Command cmd) {
+            const bool sent=link.send(cmd);
+            busyUntil=sent?Clock::time_point{}:Clock::now()+2s;
+            return sent;
+        };
         if (page && id==L"refresh" && !probeSeq &&
             !(view.info.online && (view.stage==Stage::Ready || view.stage==Stage::Captured))) probe();
         else if(page && id==L"copyFolder" && shown && shown->canCopy() && view.canCopy()) {
@@ -405,6 +453,11 @@ class Worker {
             link.side(next);
             if(next<2 && link.side()==next && view.info.online && view.info.side!=next &&
                (view.stage==Stage::Ready || view.stage==Stage::Captured)) send(Command::Reposition);
+        }
+        else if(page && id==L"autoBroadcast" && view.canSetAuto() && shown && shown->canSetAuto() &&
+                msg.HasKey(L"checked") && msg.GetNamedValue(L"checked").ValueType()==JsonValueType::Boolean) {
+            const bool on=msg.GetNamedBoolean(L"checked");
+            if(on!=view.autoBroadcast) link.autoBroadcast(on);
         }
         else if(page && id==L"keyboard" && view.canSetKeyboard() && shown && shown->canSetKeyboard() &&
                 msg.HasKey(L"checked") && msg.GetNamedValue(L"checked").ValueType()==JsonValueType::Boolean)
@@ -427,7 +480,13 @@ class Worker {
             if (page && id==L"login" && msg.HasKey(L"checked") &&
                 msg.GetNamedValue(L"checked").ValueType()==JsonValueType::Boolean)
                 cmd=msg.GetNamedBoolean(L"checked") ? Command::LoginOn:Command::LoginOff;
-            if (view.allows(cmd) && shown && shown->allows(cmd)) send(cmd);
+            if (view.allows(cmd) && shown && shown->allows(cmd)) {
+                if(cmd==Command::Stop && view.autoBroadcast) link.pauseAuto(true);
+                if(send(cmd) && cmd==Command::Start) {
+                    link.pauseAuto(false);
+                    autoHandled=true;
+                }
+            }
         }
     }
 public:
@@ -449,6 +508,7 @@ public:
         // alive across worker heartbeats. Stop even if the page did not change.
         if(radio==Radio::Denied && !current.stopped() && current.allows(Command::Stop))
             link.send(Command::Stop);
+        autoStart(current);
         if (current==shown) return;
         call(L"set_page",obj({{L"page",current.page()}}));
         auto tray = current.menu();

@@ -10,7 +10,8 @@
 namespace nm::screen {
 // In clone mode the GDI source can be the physical GPU. Follow the monitor
 // interface to its actual parent instead of trusting the source or model name.
-inline bool isAmyMonitor(const std::wstring& interfacePath) noexcept {
+inline bool isAmyMonitor(const std::wstring& interfacePath, ULONGLONG* arrival=nullptr) noexcept {
+    if(arrival) *arrival=0;
     if (interfacePath.empty() || interfacePath.find(L'|')!=std::wstring::npos ||
         interfacePath.find(L'\0')!=std::wstring::npos) return false;
     // DEVPKEY_Device_InstanceId, kept local to avoid a GUID library dependency.
@@ -36,8 +37,21 @@ inline bool isAmyMonitor(const std::wstring& interfacePath) noexcept {
         bytes>sizeof hardware || bytes%sizeof(wchar_t)) return false;
     const auto count=bytes/sizeof(wchar_t);
     if (count<2 || hardware[count-1] || hardware[count-2]) return false;
-    for (auto p=hardware; *p; p+=std::wcslen(p)+1)
-        if (_wcsicmp(p,L"usbmmidd")==0) return true;
+    for (auto p=hardware; *p; p+=std::wcslen(p)+1) {
+        if (_wcsicmp(p,L"usbmmidd")!=0) continue;
+        if(!arrival) return true;
+        // DEVPKEY_Device_LastArrivalDate changes even when the display driver
+        // reuses the same device path and GDI name on the next attachment.
+        constexpr DEVPROPKEY lastArrival{{0x83da6326,0x97a6,0x4088,
+            {0x94,0x53,0xa1,0x92,0x3f,0x57,0x3b,0x29}},102};
+        FILETIME ft{};
+        bytes=sizeof ft;
+        if(CM_Get_DevNode_PropertyW(monitor,&lastArrival,&type,reinterpret_cast<PBYTE>(&ft),
+                                    &bytes,0)!=CR_SUCCESS || type!=DEVPROP_TYPE_FILETIME ||
+           bytes!=sizeof ft) return false;
+        *arrival=(ULONGLONG(ft.dwHighDateTime)<<32)|ft.dwLowDateTime;
+        return *arrival!=0;
+    }
     return false;
 }
 }
