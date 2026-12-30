@@ -92,16 +92,18 @@ struct View {
     LONG error;
     int speed, side;
     bool reverse, mapped, detailsMapped, busy;
-    int format;
-    bool keyboard,autoBroadcast,paused;
+    bool mapCtrl,keyboard,autoBroadcast,paused;
     nm::Info info;
     CopyState copy;
     bool troubleshooting;
     bool operator==(const View&) const = default;
 
     bool stopped() const { return stage==Stage::Idle || stage==Stage::Error; }
-    bool canChooseFormat() const { return stopped() && info.online && !keyboard; }
     bool canSetKeyboard() const { return stopped() && info.online && info.keyboardCapable; }
+    bool canSetCtrl() const {
+        return mapped && keyboard && info.online && info.keyboardCapable && info.revision>=6 &&
+               stage!=Stage::Captured && stage!=Stage::Stopping;
+    }
     bool typing() const { return stage==Stage::Captured && info.typing; }
     const wchar_t* releaseLabel() const { return typing()?L"释放键鼠":L"释放鼠标"; }
     bool canSetLogin() const {
@@ -173,7 +175,7 @@ struct View {
     JsonObject stats() const {
         std::wstring heading=info.boot?L"HID Boot":L"HID Report";
         if(info.motionIntervalMs) heading+=L" · "+std::to_wstring(info.motionIntervalMs)+L" ms";
-        if(!info.boot && (format!=1 || (keyboard && info.keyboardCapable)))
+        if(!info.boot)
             heading+=L" · 滚轮 "+std::to_wstring(info.wheelSteps)+L" 格";
         auto text=L"输入 "+std::to_wstring(info.accepted)+L"   已提交 "+std::to_wstring(info.delivered)+
             L"   失败 "+std::to_wstring(info.failures)+L"   映射读取 "+std::to_wstring(info.mapReads)+L" 次";
@@ -267,34 +269,41 @@ struct View {
         if(radio!=Radio::Denied && info.online && (stage==Stage::Ready || stage==Stage::Captured)) connection.Append(stats());
         else connection.Append(radioInfo);
         JsonArray pointer;
+        const int position=side!=2 && info.online && info.side!=2 ? info.side : side;
+        std::wstring layoutHint=position==3?L"当前在下方。":position==4?L"当前在上方。":L"";
+        layoutHint+=L"在 Windows「设置 → 系统 → 显示」中拖动虚拟屏并点「应用」。鼠标从两屏相接的边缘滑出即可进入手机。";
         addTabs(pointer,L"虚拟屏位置",{
-            button(L"right",L"右侧",side==0,!mapped),
-            button(L"left",L"左侧",side==1,!mapped),
+            button(L"right",L"右侧",position==0,!mapped),
+            button(L"left",L"左侧",position==1,!mapped),
             button(L"off",L"关闭",side==2,!mapped)
-        },info.side==3?L"当前在下方":info.side==4?L"当前在上方":L"");
+        },layoutHint.c_str());
         addTabs(pointer,L"指针速度",{
             button(L"slow",L"慢速",speed==0,!mapped),
             button(L"normal",L"标准",speed==1,!mapped),
             button(L"fast",L"快速",speed==2,!mapped)
         });
-        bool combo=keyboard && info.keyboardCapable;
-        auto formatHint=!info.online?L"需启动新版后台助手":info.boot?L"Boot 通道无滚轮":
-                        combo?L"键鼠模式使用滚轮格式，关闭键盘后恢复原选择。":
-                        !canChooseFormat()?L"停止服务后可切换":format==1?L"精简模式无滚轮":L"";
-        const int activeFormat=combo?0:format;
-        if (stage!=Stage::Offline) addTabs(pointer,L"报告格式",{
-            button(L"wheel",L"滚轮",activeFormat==0,!canChooseFormat()),
-            button(L"basic",L"精简",activeFormat==1,!canChooseFormat()),
-            button(L"wide",L"16 位",activeFormat==2,!canChooseFormat()),
-            button(L"narrow",L"8 位",activeFormat==3,!canChooseFormat())
-        },formatHint);
         pointer.Append(obj({{L"kind",str(L"switch")}, {L"id",str(L"reverse")}, {L"title",str(L"反向滚动")},
                             {L"ariaLabel",str(L"反向滚动")}, {L"checked",flag(reverse)}, {L"disabled",flag(!mapped)}}));
         auto keys=list({obj({{L"kind",str(L"switch")},{L"id",str(L"keyboard")},{L"title",str(L"键盘跟随鼠标")},
             {L"ariaLabel",str(L"键盘跟随鼠标")},{L"hint",str(keyboardHint())},
             {L"checked",flag(keyboard)},{L"disabled",flag(!canSetKeyboard())}})});
+        if(info.keyboardCapable && info.revision>=6) {
+            auto hint=!keyboard?L"开启「键盘跟随鼠标」后可设置。":
+                      stage==Stage::Captured?L"按 Esc 返回电脑后可更改。":
+                      mapCtrl?L"左右 Ctrl 都用作 ⌘。按住 Ctrl，轻按空格可连续切换输入法。":
+                              L"左右 Ctrl 保留原有功能。开启后可用 Ctrl+A 全选、Ctrl+Z 撤销。";
+            keys.Append(obj({{L"kind",str(L"switch")},{L"id",str(L"mapCtrl")},
+                {L"title",str(L"将 Ctrl 映射为 ⌘ Command")},{L"ariaLabel",str(L"将 Ctrl 映射为 Command")},
+                {L"hint",str(hint)},{L"checked",flag(mapCtrl)},{L"disabled",flag(!canSetCtrl())}}));
+        }
         if(keyboard && info.keyboardCapable) {
-            if(info.revision>=3)
+            if(info.revision==5)
+                keys.Append(row(L"手机快捷键",L"左右 Ctrl 对应 ⌘，保留 Ctrl+空格切换输入法。"));
+            if((info.revision>=6 && mapCtrl) || info.revision==5)
+                keys.Append(row(L"手机内编辑",L"Ctrl+A 全选、Ctrl+C 复制、Ctrl+V 粘贴、Ctrl+Z 撤销。仅使用手机剪贴板。"));
+            else if(info.revision==4)
+                keys.Append(row(L"手机快捷键",L"Ctrl+A 全选、Ctrl+C 复制、Ctrl+V 粘贴。仅使用手机剪贴板。"));
+            else if(info.revision==3)
                 keys.Append(row(L"手机内复制粘贴",L"键盘切到手机后，按 Ctrl+C 复制、Ctrl+V 粘贴。仅使用手机剪贴板。"));
             keys.Append(row(L"中文输入",L"在 iPhone 或 iPad 上切换输入法和选字。"));
         }
@@ -374,7 +383,7 @@ class Worker {
     View snapshot() const {
         auto stage=link.status();
         return {stage,radio,link.error(),link.speed(),link.side(),link.reverse(),link.mapped(),link.detailsMapped(),
-                Clock::now()<busyUntil,link.format(),link.keyboard(),link.autoBroadcast(),link.paused(),
+                Clock::now()<busyUntil,link.mapCtrl(),link.keyboard(),link.autoBroadcast(),link.paused(),
                 stage==Stage::Offline ? nm::Info{} : link.info(),
                 copy,troubleshooting};
     }
@@ -465,9 +474,9 @@ class Worker {
         else if(page && id==L"keyboard" && view.canSetKeyboard() && shown && shown->canSetKeyboard() &&
                 msg.HasKey(L"checked") && msg.GetNamedValue(L"checked").ValueType()==JsonValueType::Boolean)
             link.keyboard(msg.GetNamedBoolean(L"checked"));
-        else if(page && view.canChooseFormat() && shown && shown->canChooseFormat() &&
-            (id==L"wheel" || id==L"basic" || id==L"wide" || id==L"narrow"))
-            link.format(id==L"wheel" ? 0 : id==L"basic" ? 1 : id==L"wide" ? 2 : 3);
+        else if(page && id==L"mapCtrl" && view.canSetCtrl() && shown && shown->canSetCtrl() &&
+                msg.HasKey(L"checked") && msg.GetNamedValue(L"checked").ValueType()==JsonValueType::Boolean)
+            link.mapCtrl(msg.GetNamedBoolean(L"checked"));
         else if (page && (id==L"slow" || id==L"normal" || id==L"fast"))
             link.settings(id==L"slow" ? 0 : id==L"fast" ? 2 : 1, view.reverse);
         else if (page && id==L"reverse")

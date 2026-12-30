@@ -15,7 +15,7 @@ enum class Command : LONG { None=0, Show=1, Start=2, Stop=3, Release=4, Test=5,
                             Grab=6, LoginOn=7, LoginOff=8, Quit=9, Reposition=10, AutoStart=11 };
 // Detail.flags bits 8..15 were zero through 0.8.1. Bump this revision only
 // when the helper and the installed page should be updated together.
-inline constexpr unsigned helperRevision=3;
+inline constexpr unsigned helperRevision=6;
 inline constexpr unsigned noticeSessionUnavailable=6;
 struct Info {
     bool online=false,login=false,testing=false,boot=false,manual=false;
@@ -31,7 +31,9 @@ struct Info {
 // A small per-user file in the plugin's --data directory. No mouse data, identifiers,
 // strings, paths, or executable commands pass through it. One writer per heartbeat.
 class Link {
-    static constexpr LONG autoBit=1<<8, pausedBit=1<<9;
+    // Leave the old report format bits (5..6) unused. Zero preserves the
+    // previous default of mapping Ctrl to Command on existing installs.
+    static constexpr LONG autoBit=1<<8, pausedBit=1<<9, nativeCtrlBit=1<<10;
     struct alignas(8) Shared {
         LONG64 worker, gui;
         LONG cmd, stage, error, prefs;
@@ -203,8 +205,8 @@ public:
     void side(int value) {
         if (value>=0 && value<=2) updatePrefs(24,value<<3);
     }
-    int format() const {return p ? int((read(&p->prefs)>>5)&3) : 0;}
-    void format(int value) {if(value>=0 && value<=3) updatePrefs(96,value<<5);}
+    bool mapCtrl() const {return p && !(read(&p->prefs)&nativeCtrlBit);}
+    void mapCtrl(bool on) {updatePrefs(nativeCtrlBit,on?0:nativeCtrlBit);}
     bool keyboard() const {return p && (read(&p->prefs)&128)!=0;}
     void keyboard(bool value) {updatePrefs(128,value?128:0);}
     // Persist a user's Stop independently of worker restarts and automatic shutdowns.

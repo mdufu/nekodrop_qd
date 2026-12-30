@@ -33,14 +33,6 @@ std::wstring dataDir() {
     if (!n || n>=std::size(local)) return {};
     return std::wstring(local)+L"\\nekodrop\\plugins\\local.nekomouse";
 }
-hid::Format reportFormat(int choice) {
-    switch(choice) {
-        case 1: return hid::Format::Basic;
-        case 2: return hid::Format::Wide;
-        case 3: return hid::Format::Narrow;
-        default: return hid::Format::Wheel;
-    }
-}
 class Background {
     HWND win{};
     Engine<> engine;
@@ -70,7 +62,7 @@ class Background {
         if(keys.cancelled()) {release();return;}
         if(!keys.open()) {
             auto surface=portal.running()?portal.inputWindow():manual.inputWindow();
-            if(!keys.begin(win,surface,engine.state())) {release();return;}
+            if(!keys.begin(win,surface,engine.state(),link.mapCtrl())) {release();return;}
         }
     }
     void halt() {
@@ -88,7 +80,7 @@ class Background {
         case Command::Start:
             if(s.stage==Stage::Idle || s.stage==Stage::Error) {
                 combo=link.keyboard();
-                engine.start(combo?hid::Format::Combo:reportFormat(link.format()));
+                engine.start(combo?hid::Format::Combo:hid::Format::Wheel);
             }
             break;
         case Command::Stop: halt(); break;

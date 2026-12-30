@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <cstdint>
@@ -14,12 +15,16 @@ using KeyReport = std::array<std::uint8_t,8>;
 
 class KeyboardState {
     KeyReport keys{};
-    // Keep physical Ctrl in keys so release order, repeats and Ctrl+click
-    // remain unchanged. Only a C/V press can start a Command chord.
-    static constexpr unsigned ctrlMask=0x11; // HID left/right Control
-    static constexpr unsigned copyKey=0x06, pasteKey=0x19;
-    bool commandChord=false;
-    bool ctrlOnly() const { return keys[0] && !(keys[0]&~ctrlMask); }
+    static constexpr unsigned ctrlMask=0x11, space=0x2c;
+    bool mapCtrl=true, switchingInput=false;
+    void updateInputSwitch() {
+        // iOS keeps the keyboard picker open while Control is held, including
+        // between Space taps. Do not release it until the last Ctrl goes up.
+        if(!(keys[0]&ctrlMask)) switchingInput=false;
+        else if(mapCtrl && !(keys[0]&~ctrlMask) &&
+                std::find(keys.begin()+2,keys.end(),space)!=keys.end())
+            switchingInput=true;
+    }
     // A key rejected at rollover stays ignored until its own release. A later
     // typematic repeat must not insert it after a slot becomes free.
     std::bitset<0x66> overflow;
@@ -102,7 +107,7 @@ public:
             const unsigned bit=1u<<(id-0xe0);
             if(((keys[0]&bit)!=0)==down) return false;
             keys[0]^=static_cast<std::uint8_t>(bit);
-            if(!ctrlOnly()) commandChord=false;
+            updateInputSwitch();
             return true;
         }
         if(overflow[id]) {
@@ -114,16 +119,12 @@ public:
                 if(down) return false;
                 for(;i+1<keys.size();++i) keys[i]=keys[i+1];
                 keys.back()=0;
-                if(!keys[2]) commandChord=false;
                 return true;
             }
             if(!keys[i]) {
                 if(!down) return false;
-                // Modifiers apply to every key in a report. Allow rolling
-                // C into V, but never turn another key into a Command shortcut.
-                commandChord=(i==2 || commandChord) && ctrlOnly() &&
-                             (id==copyKey || id==pasteKey);
                 keys[i]=static_cast<std::uint8_t>(id);
+                if(id==space) updateInputSwitch();
                 return true;
             }
         }
@@ -131,12 +132,19 @@ public:
         return false;
     }
     KeyReport report() const {
+        // Keep the physical state intact for repeats and either release order.
+        // Left/right HID GUI (Command) are three bits above left/right Ctrl.
+        const unsigned ctrl=keys[0]&ctrlMask;
+        if(!mapCtrl || switchingInput || !ctrl) return keys;
         auto out=keys;
-        // HID GUI (Command) bits are three positions above each Ctrl bit.
-        if(commandChord) out[0]=static_cast<std::uint8_t>(keys[0]<<3);
+        out[0]=static_cast<std::uint8_t>((keys[0]&~ctrlMask) | (ctrl<<3));
         return out;
     }
-    void reset() { keys={}; commandChord=false; overflow.reset(); }
+    void reset(bool mapToCommand=true) {
+        keys={}; overflow.reset();
+        mapCtrl=mapToCommand;
+        switchingInput=false;
+    }
 };
 
 enum class KeyAction { Local, Forward, Consume, Exit };

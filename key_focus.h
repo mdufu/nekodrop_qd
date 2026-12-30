@@ -107,11 +107,12 @@ public:
     bool open() const {return shown;}
     bool cancelled() const {return stop;}
     bool typing() const {return active && ownsPointer();}
-    bool begin(HWND owner,HWND mouseWindow,Snapshot const& s) {
+    bool begin(HWND owner,HWND mouseWindow,Snapshot const& s,bool mapCtrl) {
         if(shown || !mouseWindow || s.stage!=Stage::Captured || !create()) return false;
         main=owner; surface=mouseWindow; prior=GetForegroundWindow(); session=s.session;
         subscribed=s.keyboard;
-        state.reset();
+        // A preference change never remaps a modifier in mid-press.
+        state.reset(mapCtrl);
         RECT work{};
         if(!SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0)) return false;
         int dpi=int(GetDpiForWindow(badge));
