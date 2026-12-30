@@ -293,8 +293,11 @@ struct View {
         auto keys=list({obj({{L"kind",str(L"switch")},{L"id",str(L"keyboard")},{L"title",str(L"键盘跟随鼠标")},
             {L"ariaLabel",str(L"键盘跟随鼠标")},{L"hint",str(keyboardHint())},
             {L"checked",flag(keyboard)},{L"disabled",flag(!canSetKeyboard())}})});
-        if(keyboard && info.keyboardCapable)
+        if(keyboard && info.keyboardCapable) {
+            if(info.revision>=3)
+                keys.Append(row(L"手机内复制粘贴",L"键盘切到手机后，按 Ctrl+C 复制、Ctrl+V 粘贴。仅使用手机剪贴板。"));
             keys.Append(row(L"中文输入",L"在 iPhone 或 iPad 上切换输入法和选字。"));
+        }
         auto loginHint=info.online && info.revision<nm::helperRevision && !info.login?L"请先切换到插件自带的新版助手。":
                       info.notice==4?L"已有同名启动项。请在旧助手中关闭登录启动，或检查启动文件夹。":
                       info.notice==2?L"未能更改登录启动项。请检查启动文件夹。":

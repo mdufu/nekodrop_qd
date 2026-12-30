@@ -15,7 +15,7 @@ enum class Command : LONG { None=0, Show=1, Start=2, Stop=3, Release=4, Test=5,
                             Grab=6, LoginOn=7, LoginOff=8, Quit=9, Reposition=10, AutoStart=11 };
 // Detail.flags bits 8..15 were zero through 0.8.1. Bump this revision only
 // when the helper and the installed page should be updated together.
-inline constexpr unsigned helperRevision=2;
+inline constexpr unsigned helperRevision=3;
 inline constexpr unsigned noticeSessionUnavailable=6;
 struct Info {
     bool online=false,login=false,testing=false,boot=false,manual=false;

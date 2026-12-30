@@ -14,6 +14,12 @@ using KeyReport = std::array<std::uint8_t,8>;
 
 class KeyboardState {
     KeyReport keys{};
+    // Keep physical Ctrl in keys so release order, repeats and Ctrl+click
+    // remain unchanged. Only a C/V press can start a Command chord.
+    static constexpr unsigned ctrlMask=0x11; // HID left/right Control
+    static constexpr unsigned copyKey=0x06, pasteKey=0x19;
+    bool commandChord=false;
+    bool ctrlOnly() const { return keys[0] && !(keys[0]&~ctrlMask); }
     // A key rejected at rollover stays ignored until its own release. A later
     // typematic repeat must not insert it after a slot becomes free.
     std::bitset<0x66> overflow;
@@ -96,6 +102,7 @@ public:
             const unsigned bit=1u<<(id-0xe0);
             if(((keys[0]&bit)!=0)==down) return false;
             keys[0]^=static_cast<std::uint8_t>(bit);
+            if(!ctrlOnly()) commandChord=false;
             return true;
         }
         if(overflow[id]) {
@@ -107,10 +114,15 @@ public:
                 if(down) return false;
                 for(;i+1<keys.size();++i) keys[i]=keys[i+1];
                 keys.back()=0;
+                if(!keys[2]) commandChord=false;
                 return true;
             }
             if(!keys[i]) {
                 if(!down) return false;
+                // Modifiers apply to every key in a report. Allow rolling
+                // C into V, but never turn another key into a Command shortcut.
+                commandChord=(i==2 || commandChord) && ctrlOnly() &&
+                             (id==copyKey || id==pasteKey);
                 keys[i]=static_cast<std::uint8_t>(id);
                 return true;
             }
@@ -118,8 +130,13 @@ public:
         if(down) overflow.set(id);
         return false;
     }
-    KeyReport report() const { return keys; }
-    void reset() { keys={}; overflow.reset(); }
+    KeyReport report() const {
+        auto out=keys;
+        // HID GUI (Command) bits are three positions above each Ctrl bit.
+        if(commandChord) out[0]=static_cast<std::uint8_t>(keys[0]<<3);
+        return out;
+    }
+    void reset() { keys={}; commandChord=false; overflow.reset(); }
 };
 
 enum class KeyAction { Local, Forward, Consume, Exit };
