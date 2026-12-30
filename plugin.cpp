@@ -14,6 +14,7 @@ namespace {
 using namespace winrt::Windows::Data::Json;
 using nm::Command;
 using nm::Stage;
+using nm::DriverState;
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using winrt::hstring;
@@ -99,6 +100,10 @@ struct View {
     bool operator==(const View&) const = default;
 
     bool stopped() const { return stage==Stage::Idle || stage==Stage::Error; }
+    bool canInstallDriver() const {
+        return mapped && detailsMapped && info.online && info.revision==nm::helperRevision &&
+               nm::canInstall(info.driver) && nm::safeSetupStage(stage) && !info.testing;
+    }
     bool canSetKeyboard() const { return stopped() && info.online && info.keyboardCapable; }
     bool canSetCtrl() const {
         return mapped && keyboard && info.online && info.keyboardCapable && info.revision>=6 &&
@@ -137,8 +142,9 @@ struct View {
         if(info.testing) return L"正在测试指针，请留意手机上是否有移动。";
         if(info.notice==1) return L"手动接管失败。请保持 NekoDrop 在前台，松开鼠标按键后重试。";
         if(info.notice==5) return L"已检测到其他或无法核实的虚拟屏。可用「手动接管」，按 Esc 退出。";
-        if(info.notice==3) return L"虚拟屏未就绪，可用手动接管，按 Esc 退出。";
         if(side==2) return L"虚拟屏已关闭。手动接管后按 Esc 退出。";
+        if(nm::canInstall(info.driver)) return L"自动跨屏需安装随附的驱动，也可直接用「手动接管」。";
+        if(info.notice==3) return L"虚拟屏未就绪，详见下方「鼠标」。可先用手动接管。";
         if(!info.online) return L"滑入虚拟屏即可控制，按 Esc 回电脑。";
         switch(info.side) {
         case 0:return L"向右滑入，向左持续推回。按 Esc 退出。";
@@ -148,11 +154,42 @@ struct View {
         default:return L"正在准备虚拟屏。手动接管后按 Esc 退出。";
         }
     }
+    std::wstring driverHint() const {
+        if(info.notice==7) return L"请保持 NekoDrop 在前台，再点「安装驱动」。";
+        switch(info.driver) {
+        case DriverState::Missing:
+            return canInstallDriver()?L"未安装 Amyuni 驱动。已随插件提供，安装需管理员确认。手动接管无需安装。":
+                   L"未安装 Amyuni 驱动。请在停止服务或手机连接就绪后安装。";
+        case DriverState::Problem:return L"驱动接口异常。请在设备管理器中检查 USB Mobile Monitor Virtual Display。不会重复安装。";
+        case DriverState::Installing:return L"请确认 Windows 的管理员提示并阅读驱动许可。取消后仍可手动接管。";
+        case DriverState::Restart:return L"驱动已安装，Windows 提示需重启电脑后生效。";
+        case DriverState::Cancelled:return L"已取消安装，可继续使用手动接管。";
+        case DriverState::Failed: {
+            wchar_t msg[96]{};
+            swprintf_s(msg,L"驱动安装失败，错误码 0x%08X。请检查 Windows 设备安装限制。",info.displayError);
+            return msg;
+        }
+        case DriverState::Installed:return L"已安装，正在等待 Windows 启动驱动。";
+        default:break;
+        }
+        if(info.notice==3 && side!=2) {
+            switch(info.displayError) {
+            case ERROR_NOT_FOUND:return L"未找到驱动接口，请等待驱动就绪后再点一次「左侧」或「右侧」。";
+            case ERROR_TIMEOUT:return L"驱动已接受请求，但 Windows 未启用新屏幕。请检查显示设置是否为复制模式。";
+            case ERROR_ACCESS_DENIED:return L"Windows 拒绝访问虚拟屏驱动。请在电脑本地会话重试。";
+            case ERROR_BAD_CONFIGURATION:return L"Windows 未能应用虚拟屏位置。请检查显示设置中的扩展布局。";
+            case ERROR_BAD_DEVICE:return L"找不到唯一的 Amyuni 设备接口。请检查虚拟显示适配器是否重复。";
+            case 0:return L"虚拟屏未独立扩展或布局发生变化。请在显示设置中检查。";
+            default:return L"虚拟屏创建失败，Windows 错误码 "+std::to_wstring(info.displayError)+L"。";
+            }
+        }
+        return {};
+    }
     const wchar_t* keyboardHint() const {
         if (typing()) return L"按键正在发往手机。按 Esc 返回电脑。";
         if (!info.online) return L"未收到助手详情。请检查是否正在运行旧版助手。";
         if (!info.keyboardCapable) return L"当前仅支持鼠标。请退出旧版助手，再从插件目录启动新版。";
-        if (!keyboard) return stopped()?L"接管鼠标时临时转发实体按键，绿色提示表示已切到手机。":L"停止服务后可开启。";
+        if (!keyboard) return stopped()?L"默认关闭。开启后，接管时出现绿色提示即可在手机上输入。":L"键盘留在电脑。先停止服务，打开此开关，再开始广播。";
         if (stage==Stage::Ready || stage==Stage::Captured) {
             if (!info.keyboard) return L"手机尚未连接键盘，键盘留在电脑。请重新连接手机蓝牙。";
             if (stage==Stage::Captured) return L"未接管键盘，键盘留在电脑。按 Esc 退出后重试。";
@@ -199,7 +236,7 @@ struct View {
         case Stage::Captured:
             if (typing()) return row((L"正在使用键鼠控制"+device()).c_str(),L"键盘已切到手机，按 Esc 返回电脑。");
             if (keyboard) return row((L"仅鼠标正在控制"+device()).c_str(),L"键盘留在电脑，按 Esc 释放鼠标。");
-            return row((L"正在控制设备"+device()).c_str(),info.manual || side==2 ? L"按 Esc 释放鼠标。" : movement());
+            return row((L"仅鼠标正在控制"+device()).c_str(),L"键盘跟随已关闭，按键留在电脑。按 Esc 释放鼠标。");
         case Stage::Suspended: return row(L"设备已暂停输入", L"请唤醒设备并检查蓝牙连接。");
         case Stage::Multiple: return row(L"输入已锁定", L"请断开其他设备，只保留要控制的那一台。");
         case Stage::Error: {
@@ -269,9 +306,17 @@ struct View {
         if(radio!=Radio::Denied && info.online && (stage==Stage::Ready || stage==Stage::Captured)) connection.Append(stats());
         else connection.Append(radioInfo);
         JsonArray pointer;
+        const auto hintDriver=driverHint();
+        if(!hintDriver.empty()) {
+            auto drive=row(L"虚拟屏驱动",hintDriver.c_str());
+            if(canInstallDriver()) drive.SetNamedValue(L"buttons",list({button(L"installDriver",L"安装驱动",true)}));
+            pointer.Append(drive);
+        }
         const int position=side!=2 && info.online && info.side!=2 ? info.side : side;
         std::wstring layoutHint=position==3?L"当前在下方。":position==4?L"当前在上方。":L"";
-        layoutHint+=L"在 Windows「设置 → 系统 → 显示」中拖动虚拟屏并点「应用」。鼠标从两屏相接的边缘滑出即可进入手机。";
+        if(stage!=Stage::Ready && stage!=Stage::Captured && stage!=Stage::Suspended)
+            layoutHint+=L"手机连接后才会创建虚拟屏。";
+        layoutHint+=L"在 Windows「设置 → 系统 → 显示」中拖动虚拟屏并点「应用」。从两屏相接的边缘滑出即可进入手机。";
         addTabs(pointer,L"虚拟屏位置",{
             button(L"right",L"右侧",position==0,!mapped),
             button(L"left",L"左侧",position==1,!mapped),
@@ -448,6 +493,8 @@ class Worker {
         };
         if (page && id==L"refresh" && !probeSeq &&
             !(view.info.online && (view.stage==Stage::Ready || view.stage==Stage::Captured))) probe();
+        else if(page && id==L"installDriver" && shown && shown->canInstallDriver() && view.canInstallDriver())
+            send(Command::InstallDriver);
         else if(page && id==L"copyFolder" && shown && shown->canCopy() && view.canCopy()) {
             copy=CopyState::Pending;
             copyDeadline=Clock::now()+5s;

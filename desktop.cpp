@@ -5,6 +5,7 @@
 #include "screen_link.h"
 #include "key_focus.h"
 #include "startup.h"
+#include "driver.h"
 #include <shellapi.h>
 #include <wtsapi32.h>
 
@@ -39,12 +40,13 @@ class Background {
     KeyFocus keys{engine};
     screen::Manager screens;
     screen::LinkGate screenLink;
+    driver::Setup driverSetup;
     Portal<> portal{engine};
     Manual<Engine<>> manual{engine};
     Link link;
     const std::wstring dir=dataDir();
     bool linked=false, login=false;
-    bool combo=false, priorKeyboard=false, priorTyping=false;
+    bool combo=false, priorKeyboard=false, priorTyping=false, retryDisplay=false;
     ULONGLONG lastLink=0,lastTry=0,lastStats=0,until=0;
     unsigned notice=0,manualSession=0;
     Stage previous=Stage::Offline;
@@ -84,6 +86,14 @@ class Background {
             }
             break;
         case Command::Stop: halt(); break;
+        case Command::InstallDriver: {
+            HWND host{}; DWORD tid{};
+            if(safeSetupStage(s.stage) && !s.testing && canInstall(driverSetup.status())) {
+                if(manual_detail::Desktop::hostForeground(host,tid)) driverSetup.start();
+                else note(7);
+            }
+            break;
+        }
         case Command::Release: release(); break;
         case Command::Test:
             if(s.stage==Stage::Ready && !s.testing) engine.testPointer(s.session);
@@ -138,6 +148,13 @@ class Background {
         }
         manual.settings(link.speed(),link.reverse());
         bool connected=state.stage==Stage::Ready || state.stage==Stage::Captured;
+        auto before=driverSetup.status();
+        bool available=driverSetup.poll(now,state.stage!=Stage::Captured);
+        if(available && before!=DriverState::Unknown) retryDisplay=true;
+        if(retryDisplay && state.stage==Stage::Ready) {
+            if(link.side()!=2) screens.retryFailed();
+            retryDisplay=false;
+        }
         auto screen=screens.update(screenLink.update(state.stage,link.side(),now));
         portal.sync(screen,state,link.speed(),link.reverse());
         followMouse();
@@ -145,9 +162,11 @@ class Background {
         // Never refresh NekoDrop's page on every packet.
         const bool typing=state.stage==Stage::Captured && state.keyboard && keys.typing();
         if(c!=Command::None || previous!=state.stage || priorKeyboard!=state.keyboard ||
-           priorTyping!=typing || now-lastStats>=1000) {
+           priorTyping!=typing || before!=driverSetup.status() || now-lastStats>=1000) {
             Info i;
             i.revision=helperRevision;
+            i.driver=driverSetup.status();
+            i.displayError=i.driver==DriverState::Failed?driverSetup.failure():screen.error;
             i.keyboardCapable=true;i.keyboard=state.keyboard;i.typing=typing;
             priorKeyboard=state.keyboard;priorTyping=typing;
             i.online=true;i.login=login;i.testing=state.testing;i.boot=state.boot;
@@ -237,6 +256,11 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
     int argc=0;
     auto argv=CommandLineToArgvW(GetCommandLineW(),&argc);
     if(!argv) return 1;
+    if(argc==2 && std::wstring_view(argv[1])==nm::driver::installArg) {
+        LocalFree(argv);
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return nm::driver::installer();
+    }
     for(int i=1;i+1<argc;i+=2) if(std::wstring_view(argv[i])==L"--data") {
         int ret=runPlugin(argc,argv);
         LocalFree(argv);

@@ -6,10 +6,10 @@
     "en": "Neko Mouse"
   },
   "description": {
-    "zh": "用电脑键鼠控制 iPhone 或 iPad，按 Esc 返回。首次使用请按页面提示，在插件目录双击自带的 NekoMouse.exe 启动沙盒外助手。iPhone 需开启辅助触控。手动接管无需虚拟屏，自动跨屏需 Amyuni 驱动。",
-    "en": "Control an iPhone or iPad with your mouse and optional keyboard. Press Esc to return. Run the included NekoMouse.exe outside the sandbox from the plugin folder. iPhone requires AssistiveTouch. Automatic switching requires the Amyuni driver."
+    "zh": "用电脑键鼠控制 iPhone 或 iPad，按 Esc 返回。请在插件目录双击 NekoMouse.exe 启动沙盒外助手。iPhone 需开启辅助触控。内含可选的 Amyuni 虚拟屏驱动，安装需管理员确认。手动接管无需驱动。",
+    "en": "Use a mouse and optional keyboard on iPhone or iPad. Run NekoMouse.exe outside the sandbox. iPhone requires AssistiveTouch. Includes an optional Amyuni display driver requiring admin approval. Manual control works without it."
   },
-  "version": "0.9.6",
+  "version": "0.9.7",
   "minNekodrop": "3.8.2",
   "kind": "integration",
   "category": "tool",

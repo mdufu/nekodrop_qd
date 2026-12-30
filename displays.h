@@ -86,17 +86,31 @@ inline std::optional<Output> mirroredPanel(const std::vector<Output>& list,const
 // Amyuni usbmmidd v2 monitor plug/unplug protocol, also used by RustDesk.
 // Only talk to the existing USB Mobile Monitor interface. Never install, stop
 // or remove a display adapter. A successful call alone does not imply a screen.
-inline DWORD request(bool plug) {
+inline DWORD driverPath(std::wstring& path) {
     GUID g{0xb5ffd75f,0xda40,0x4353,{0x8f,0xf8,0xb6,0xda,0xf6,0xf1,0xd8,0xca}};
-    ULONG chars=0;
-    if(CM_Get_Device_Interface_List_SizeW(&chars,&g,nullptr,CM_GET_DEVICE_INTERFACE_LIST_PRESENT)!=CR_SUCCESS
-        || chars<3 || chars>32768) return ERROR_NOT_FOUND;
-    std::vector<wchar_t> paths(chars,0);
-    if(CM_Get_Device_Interface_ListW(&g,nullptr,paths.data(),chars,CM_GET_DEVICE_INTERFACE_LIST_PRESENT)!=CR_SUCCESS)
-        return ERROR_NOT_FOUND;
-    std::wstring path(paths.data());
-    if(path.size()+1>=chars || paths[path.size()+1]!=0 ||
-       path.find(L"UsbmmIddDriver")==std::wstring::npos) return ERROR_BAD_DEVICE;
+    for(int attempt=0;attempt<3;++attempt) {
+        ULONG chars=0;
+        if(CM_Get_Device_Interface_List_SizeW(&chars,&g,nullptr,CM_GET_DEVICE_INTERFACE_LIST_PRESENT)!=CR_SUCCESS ||
+           chars>32768) return ERROR_GEN_FAILURE;
+        if(chars<3) return ERROR_NOT_FOUND;
+        std::vector<wchar_t> paths(chars,0);
+        auto rc=CM_Get_Device_Interface_ListW(&g,nullptr,paths.data(),chars,CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
+        if(rc==CR_BUFFER_SMALL) continue;
+        if(rc!=CR_SUCCESS || paths.back()!=0) return ERROR_GEN_FAILURE;
+        path=paths.data();
+        if(path.empty()) return ERROR_NOT_FOUND;
+        DEVINST adapter{};
+        // The OS owns the symbolic link spelling. Verify the actual device,
+        // and never pick an arbitrary one if there are multiple interfaces.
+        if(path.size()+1>=chars || paths[path.size()+1]!=0 ||
+           !interfaceNode(path,adapter,false) || !isAmyAdapter(adapter)) return ERROR_BAD_DEVICE;
+        return ERROR_SUCCESS;
+    }
+    return ERROR_RETRY;
+}
+inline DWORD request(bool plug) {
+    std::wstring path;
+    if(auto ec=driverPath(path)) return ec;
     auto h=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
                        nullptr,OPEN_EXISTING,0,nullptr);
     if(h==INVALID_HANDLE_VALUE) return GetLastError();
@@ -483,6 +497,15 @@ public:
         if(side==0 || side==1) {
             forced=side;
             if(wanted==side) signal.notify_one();
+        }
+    }
+    // A driver can arrive while the phone sleeps. Retry only a failed open,
+    // not a live layout, another app's display or a screen we lost track of.
+    void retryFailed() {
+        std::lock_guard guard(lock);
+        if(current.mode==Mode::Failed && !plugged && wanted==applied && wanted!=2) {
+            applied=2;
+            signal.notify_one();
         }
     }
     State update(int side) {

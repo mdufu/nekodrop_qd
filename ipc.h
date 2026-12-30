@@ -12,10 +12,18 @@ namespace nm {
 enum class Stage : LONG { Offline=0, Idle=1, Starting=2, Pairing=3, Ready=4, Captured=5,
                           Suspended=6, Multiple=7, Error=8, Stopping=9 };
 enum class Command : LONG { None=0, Show=1, Start=2, Stop=3, Release=4, Test=5,
-                            Grab=6, LoginOn=7, LoginOff=8, Quit=9, Reposition=10, AutoStart=11 };
+                            Grab=6, LoginOn=7, LoginOff=8, Quit=9, Reposition=10, AutoStart=11,
+                            InstallDriver=12 };
+enum class DriverState : unsigned { Unknown, Missing, Ready, Problem, Installing, Restart, Cancelled, Failed, Installed };
+inline bool canInstall(DriverState s) {
+    return s==DriverState::Missing || s==DriverState::Cancelled || s==DriverState::Failed;
+}
+inline bool safeSetupStage(Stage s) {
+    return s==Stage::Idle || s==Stage::Error || s==Stage::Ready;
+}
 // Detail.flags bits 8..15 were zero through 0.8.1. Bump this revision only
 // when the helper and the installed page should be updated together.
-inline constexpr unsigned helperRevision=6;
+inline constexpr unsigned helperRevision=7;
 inline constexpr unsigned noticeSessionUnavailable=6;
 struct Info {
     bool online=false,login=false,testing=false,boot=false,manual=false;
@@ -25,6 +33,8 @@ struct Info {
     unsigned recoveries=0;
     bool keyboard=false,typing=false,keyboardCapable=false;
     unsigned revision=0;
+    DriverState driver=DriverState::Unknown;
+    unsigned displayError=0;
     bool operator==(const Info&) const = default;
 };
 
@@ -127,7 +137,14 @@ public:
         v.side=data.side;
         v.delivered=data.delivered;v.failures=data.failures;v.accepted=data.accepted;
         v.wheelSteps=data.wheelSteps;v.motionIntervalMs=data.motionIntervalMs;
-        v.mapReads=data.mapReads;v.notice=data.notice;
+        v.mapReads=data.mapReads;v.notice=data.notice&255u;
+        if(data.revision>=7) {
+            // SetupAPI error codes have a fixed high word. Preserve the
+            // distinction between SetupAPI and ordinary Win32 errors.
+            auto ec=data.displayError;
+            if(data.driver==DriverState::Failed && (ec>>16)==0xe000u) ec=0x8000u|(ec&0x7fffu);
+            v.notice|=((unsigned(data.driver)&255u)<<8)|(std::min(ec,65535u)<<16);
+        }
         v.time=data.online?now():0;
         size_t n=std::min(data.target.size(),std::size(v.target)-1);
         if(n && IS_HIGH_SURROGATE(data.target[n-1])) --n;
@@ -149,7 +166,7 @@ public:
             if(!(v.flags&1) || !alive(&v.time)) return {};
             Info result{true,bool(v.flags&2),bool(v.flags&4),bool(v.flags&8),bool(v.flags&16),
                 v.side>=0 && v.side<=4?int(v.side):2,v.delivered,v.failures,v.accepted,
-                v.wheelSteps,v.motionIntervalMs,v.mapReads,v.notice,{}};
+                v.wheelSteps,v.motionIntervalMs,v.mapReads,v.notice&255u,{}};
             v.target[std::size(v.target)-1]=0;
             result.target=v.target;
             result.recoveries=v.flags>>16;
@@ -157,6 +174,13 @@ public:
             result.typing=(v.flags&64)!=0;
             result.keyboardCapable=(v.flags&128)!=0;
             result.revision=(v.flags>>8)&255u;
+            if(result.revision>=7) {
+                auto d=(v.notice>>8)&255u;
+                if(d<=unsigned(DriverState::Installed)) result.driver=DriverState(d);
+                result.displayError=v.notice>>16;
+                if(result.driver==DriverState::Failed && (result.displayError&0x8000u))
+                    result.displayError=0xe0000000u|(result.displayError&0x7fffu);
+            }
             return result;
         }
         return {};
@@ -185,7 +209,7 @@ public:
     Command take() {
         if (!p || worker) return Command::None;
         auto val = InterlockedExchange(&p->cmd,0);
-        return workerAlive() && val>=1 && val<=LONG(Command::AutoStart) ? Command(val) : Command::None;
+        return workerAlive() && val>=1 && val<=LONG(Command::InstallDriver) ? Command(val) : Command::None;
     }
     int speed() const {
         LONG val = p ? (read(&p->prefs)&3) : 0;

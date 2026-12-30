@@ -2,9 +2,9 @@
 
 **轻点是一款需要配合 [NekoDrop](https://github.com/zheznanohana/nekodrop) 使用的 Windows 插件。** 在 NekoDrop 中安装并启用轻点后，就能用电脑的鼠标和键盘通过蓝牙控制 iPhone 或 iPad。
 
-[下载 NekoDrop](https://github.com/zheznanohana/nekodrop/releases) · **[下载轻点 0.9.6 插件](https://github.com/mdufu/nekodrop_qd/releases/download/v0.9.6/local.nekomouse-0.9.6.nekoplugin)** · [查看版本说明](https://github.com/mdufu/nekodrop_qd/releases/tag/v0.9.6)
+[下载 NekoDrop](https://github.com/zheznanohana/nekodrop/releases) · **[下载轻点 0.9.7 插件](https://github.com/mdufu/nekodrop_qd/releases/download/v0.9.7/local.nekomouse-0.9.7.nekoplugin)** · [查看版本说明](https://github.com/mdufu/nekodrop_qd/releases/tag/v0.9.7)
 
-**0.9.6** 可在[键盘跟随鼠标](#键盘跟随鼠标)下选择是否将左右 **Ctrl** 映射为 **⌘ Command**。按住 Ctrl 时可多次按空格切换输入法，松开 Ctrl 才收起列表。
+**0.9.7** 内置可选的 [Amyuni x64 虚拟屏驱动](#使用内置虚拟屏驱动)。需要自动跨屏时，在轻点「鼠标」区点击「安装驱动」，确认 Windows 管理员提示并阅读许可。仅用「手动接管」可跳过这一步。
 
 ## 第一次使用
 
@@ -14,9 +14,18 @@
 2. **安装轻点**。在 NekoDrop「设置 → 商店」搜索「轻点」并安装，或下载上方的插件包，选择「从文件安装」。然后到「插件 → 工具」启用「轻点 · 蓝牙鼠标」。
 3. **启动随包助手**。在 NekoDrop 侧栏打开「轻点 · 蓝牙鼠标」，点「复制助手目录」。按 **Win + E** 打开文件资源管理器，按 **Ctrl + L** 选中地址栏，粘贴路径并回车。若未允许写入剪贴板，可按页面显示的路径手动打开文件夹。
 4. **连接手机**。双击目录里的 `NekoMouse.exe`，它会在 NekoDrop 沙盒外运行。回到轻点页面，看到「助手就绪」后点「开始广播」。在 iPhone 上开启「辅助触控」并配对，iPad 可从蓝牙设置配对。[查看配对步骤](#连接与使用)
-5. **开始控制**。连接后点「手动接管」，按 **Esc** 返回电脑。安装 Amyuni 虚拟显示器驱动后，也可以直接把鼠标滑入虚拟屏，滑回电脑时结束接管。
+5. **开始控制**。连接后点「手动接管」，按 **Esc** 返回电脑。要从屏幕边缘自动切换，按下方步骤启用虚拟屏。
 
 需要一起使用键盘时，先停止服务，打开「键盘跟随鼠标」，再开始广播。
+
+## 使用内置虚拟屏驱动
+
+1. 启动随包的新版助手，在轻点的「鼠标」区查看驱动状态。若缺少驱动，保持 NekoDrop 在前台，点「安装驱动」。正在等待手机连接时，可先停止服务。已经识别到驱动时无需再装。
+2. 确认 Windows 管理员提示后阅读许可，选择「是」才安装。安装可能让显示器短暂闪烁。若系统要求重启，请先保存工作。取消时仍可用「手动接管」。
+3. 选「右侧」或「左侧」，开启广播并连上手机。**只有手机订阅鼠标输入后才会创建扩展屏**。安装驱动本身不会额外添加一块常驻显示器。无需运行厂商批处理或手动执行 enableidd，否则可能重复创建。
+4. 在 Windows「设置 → 系统 → 显示」调整虚拟屏位置，贴到目标显示器旁边后点「应用」。如显示复制模式，先检查能否切到扩展。若驱动接受请求但仍没有显示器，请记录「虚拟屏驱动」的提示以及 winver 中的系统版本。遇到占用提示时先确认是否有其他远程桌面软件在用同一驱动。
+
+驱动来自 Amyuni Technologies Inc. 的 [USB Mobile Monitor v2 官方包](https://www.amyuni.com/downloads/usbmmidd_v2.zip)，版本 2.0.0.1。[原始许可](third_party/amyuni/License.txt)说明可能显示广告页。厂商包内的说明列出 Windows 10，Windows 11 兼容性需实机确认。仅支持 x64 安装，无需单独下载。插件和助手的正常运行不需要提升权限。驱动是系统组件，卸载轻点时会保留，以免影响共用驱动的程序。
 
 ## 自动启动
 
@@ -79,6 +88,6 @@
 
 ## 构建
 
-安装 Visual Studio 2022 的「使用 C++ 的桌面开发」、带 C++/WinRT 的 Windows SDK 和 Python 3。在仓库根目录运行 `build.cmd`，脚本会生成图标、编译程序并打包。运行插件无需安装 Python。
+安装 Visual Studio 2022 的「使用 C++ 的桌面开发」、带 C++/WinRT 的 Windows SDK 和 Python 3。在仓库根目录运行 `build.cmd`，脚本会先核验驱动文件的 SHA-256，再生成图标、编译程序并打包。运行插件无需安装 Python。驱动原件存放在 `third_party/amyuni`，来自 SHA-256 为 `629b51e9944762bae73948171c65d09a79595cf4c771a82ebc003fbba5b24f51` 的官方压缩包。只嵌入原始 INF、CAT、x64 DLL 和许可文件，不运行第三方安装器。
 
 `build` 目录包含插件安装包、便携包、源码包以及商店映射文件和 PR 草稿。映射默认指向 `mdufu/nekodrop_qd`。重新打包后请使用与新包一起生成的 SHA-256 摘要。

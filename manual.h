@@ -27,16 +27,20 @@ struct Desktop : WindowsPointer {
         }
         return h;
     }
-    static bool ready(HWND& owner,POINT& p) {
+    static bool hostForeground(HWND& owner,DWORD& tid) {
         owner=GetForegroundWindow();
         DWORD pid{};
-        DWORD tid=owner ? GetWindowThreadProcessId(owner,&pid) : 0;
+        tid=owner ? GetWindowThreadProcessId(owner,&pid) : 0;
         if(!tid || !pid) return false;
         winrt::handle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid)};
         wchar_t path[32768];
         DWORD n=DWORD(std::size(path));
-        if(!process || !QueryFullProcessImageNameW(process.get(),0,path,&n) ||
-           !hostName(std::wstring_view(path,n))) return false;
+        return process && QueryFullProcessImageNameW(process.get(),0,path,&n) &&
+               hostName(std::wstring_view(path,n)) && GetForegroundWindow()==owner;
+    }
+    static bool ready(HWND& owner,POINT& p) {
+        DWORD tid{};
+        if(!hostForeground(owner,tid)) return false;
         GUITHREADINFO gui{};gui.cbSize=sizeof(gui);
         if(!GetGUIThreadInfo(tid,&gui) || gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize)
             return false;

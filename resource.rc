@@ -1,9 +1,14 @@
 #include <windows.h>
 #pragma code_page(65001)
 1 ICON "mouse.ico"
+// Original Amyuni v2 x64 files, verified before resource compilation.
+201 RCDATA "..\\third_party\\amyuni\\usbmmIdd.inf"
+202 RCDATA "..\\third_party\\amyuni\\usbmmidd.cat"
+203 RCDATA "..\\third_party\\amyuni\\x64\\usbmmIdd.dll"
+204 RCDATA "..\\third_party\\amyuni\\License.txt"
 1 VERSIONINFO
- FILEVERSION 0,9,6,0
- PRODUCTVERSION 0,9,6,0
+ FILEVERSION 0,9,7,0
+ PRODUCTVERSION 0,9,7,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -15,9 +20,9 @@ BEGIN
   BLOCK "080404b0"
   BEGIN
     VALUE "FileDescription", "轻点 · 蓝牙鼠标"
-    VALUE "FileVersion", "0.9.6"
+    VALUE "FileVersion", "0.9.7"
     VALUE "ProductName", "Neko Mouse"
-    VALUE "ProductVersion", "0.9.6"
+    VALUE "ProductVersion", "0.9.7"
     VALUE "OriginalFilename", "NekoMouse.exe"
   END
  END
