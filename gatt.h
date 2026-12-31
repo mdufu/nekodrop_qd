@@ -104,12 +104,14 @@ template<class Session> struct DeviceState {
     std::optional<uint8_t> mode;
     bool suspended=false;
     nm::hid::MapProgress progress;
+    unsigned generation=0;
     bool expire() {
         if (life(session)!=GattSessionStatus::Closed) return false;
         session=Session{nullptr};
         suspended=false;
         mode.reset();
         progress.contiguous=0;
+        ++generation;
         return true;
     }
     bool write(Session const& current, bool protocol, uint8_t v) {
@@ -123,12 +125,16 @@ template<class Session> struct DeviceState {
             changed=changed || suspended!=(v==0);
             suspended=v==0;
         }
+        if(changed) ++generation;
         return changed;
     }
 };
 struct Events {
     nm::hid::Format format=nm::hid::Format::Basic; // Fixed before registration.
     std::atomic<unsigned> revision{0};
+    // Suspend and Protocol Mode affect only their sender in dual mode.
+    // A subscription change still invalidates both hosts' captured clients.
+    std::atomic<unsigned> subscriptions{0};
     std::atomic<int> adError{0};
     std::atomic<ULONGLONG> lastRequest{0};
     using Device=DeviceState<GattSession>;
@@ -205,6 +211,7 @@ struct Peer {
     unsigned mapReads=0;
     bool keyboard=false;
     GattSubscribedClient keyboardClient{nullptr};
+    bool directed=false;
 };
 
 template<class Client> struct Subscribers {
@@ -263,6 +270,77 @@ inline InputRoute inputRoute(auto const& regular,auto const& boot,auto const& ke
     auto mouse=nm::hid::route(regular.id,boot.id,mode);
     return {mouse,mouse==Channel::Report && !keys.empty()};
 }
+
+// Owned by the engine's MTA, not a particular GATT provider. Rebuilding a
+// failed radio must not recycle a disconnected device's display assignment.
+struct Bindings {
+    std::array<hstring,2> ids{};
+    std::array<hstring,2> pending{};
+    std::array<std::wstring,2> names{};
+    bool full() const {return !ids[1].empty();}
+    bool contains(hstring const& id) const {
+        return !id.empty() && (ids[0]==id || ids[1]==id);
+    }
+};
+template<class P> struct PeerSet {
+    std::array<P,2> devices{};
+    bool blocked=false;
+};
+template<class Client> struct Channels {
+    Subscribers<Client> report{},boot{},keyboard{};
+};
+// One entry per *exact* DeviceId, not per protocol or reported friendly name.
+// Key-only subscriptions count against the limit but never create a display.
+template<class Client> struct InputSet {
+    using Row=Channels<Client>;
+    std::map<hstring,Row> rows;
+    bool blocked=false;
+    void scan(auto const& list, Subscribers<Client> Row::*field) {
+        if(blocked) return;
+        try {
+            auto size=list.Size();
+            for(uint32_t i=0;i<size;++i) {
+                auto c=list.GetAt(i);
+                if(!c) {blocked=true;return;}
+                auto s=c.Session();
+                auto status=life(s);
+                if(status==GattSessionStatus::Closed) continue;
+                if(status!=GattSessionStatus::Active) {blocked=true;return;}
+                auto d=s.DeviceId();
+                auto id=d?d.Id():hstring{};
+                if(id.empty() || (rows.size()==2 && !rows.contains(id))) {blocked=true;return;}
+                auto& channel=rows[id].*field;
+                if(channel.client) {blocked=true;return;}
+                channel.client=c;
+                channel.id=id;
+            }
+        } catch(hresult_error const&) { blocked=true; }
+    }
+    bool allowed(Bindings const& slots) const {
+        unsigned used=unsigned(!slots.ids[0].empty())+unsigned(!slots.ids[1].empty());
+        for(auto const& [id,row]:rows) if(!slots.contains(id)) ++used;
+        return !blocked && used<=2;
+    }
+    bool assign(Bindings& slots) const {
+        if(!allowed(slots)) {slots.pending={};return false;}
+        std::array<hstring,2> waiting{};
+        unsigned n=0;
+        for(auto const& [id,row]:rows) {
+            if(slots.contains(id) || (row.report.empty() && row.boot.empty())) continue;
+            // Two coherent samples before binding. If both already existed
+            // on startup, the map provides a deterministic tie-breaker.
+            if(slots.pending[0]!=id && slots.pending[1]!=id) {
+                waiting[n++]=id;
+                continue;
+            }
+            const unsigned which=slots.ids[0].empty()?0:1;
+            slots.ids[which]=id;
+            slots.names[which]=which?L"设备 2":L"设备 1";
+        }
+        slots.pending=waiting;
+        return true;
+    }
+};
 inline HRESULT notifyError(GattCommunicationStatus status,bool protocol) {
     if (status==GattCommunicationStatus::AccessDenied) return E_ACCESSDENIED;
     if (protocol || status==GattCommunicationStatus::ProtocolError)
@@ -271,6 +349,55 @@ inline HRESULT notifyError(GattCommunicationStatus status,bool protocol) {
         return HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
     return status==GattCommunicationStatus::Success ? S_OK : E_FAIL;
 }
+
+// Windows may offer an association endpoint or a Bluetooth address as the
+// "friendly" name before enumeration finishes. Keep the slot alias then.
+inline std::wstring friendlyName(std::wstring_view raw,std::wstring_view id) {
+    std::wstring name;
+    for(wchar_t c:raw) {
+        if(c>=32 && !(c>=0x202a && c<=0x202e) && !(c>=0x2066 && c<=0x2069)) name+=c;
+    }
+    if(name.find_first_not_of(L" ")==std::wstring::npos ||
+       (!id.empty() && name.find(id)!=std::wstring::npos)) return {};
+    unsigned digits=0;
+    for(wchar_t c:name) {
+        if((c>=L'0' && c<=L'9') || (c>=L'A' && c<=L'F') || (c>=L'a' && c<=L'f')) {
+            if(++digits>=12) return {};
+        } else if(c!=L':' && c!=L'-' && c!=L'.') digits=0;
+    }
+    return name;
+}
+
+struct NameLookup {
+    hstring id;
+    std::wstring cached;
+    std::chrono::steady_clock::time_point retry{};
+    Windows::Foundation::IAsyncOperation<Windows::Devices::Enumeration::DeviceInformation> op{nullptr};
+    // Poll without waiting on either host. Keep the fallback or previous
+    // friendly name if a provider restart interrupts resolution.
+    void resolve(hstring const& current,std::wstring& display) {
+        using namespace Windows::Devices::Enumeration;
+        try {
+            if(current!=id) {
+                id=current;
+                cached.clear();
+                op=nullptr;
+                retry={};
+            }
+            auto now=std::chrono::steady_clock::now();
+            if(!id.empty() && cached.empty() && !op && now>=retry) {
+                retry=now+3s;
+                op=DeviceInformation::CreateFromIdAsync(id,
+                    single_threaded_vector<hstring>(),DeviceInformationKind::AssociationEndpoint);
+            }
+            if(op && op.Status()!=Windows::Foundation::AsyncStatus::Started) {
+                auto device=std::exchange(op,nullptr).GetResults();
+                if(device) cached=friendlyName(device.Name(),id);
+            }
+            if(!cached.empty()) display=cached;
+        } catch (...) {op=nullptr;}
+    }
+};
 
 class Server {
     GattServiceProvider hid{nullptr}, battery{nullptr};
@@ -286,40 +413,46 @@ class Server {
         if (!keyInput) return {};
         return scanSubscribers(keyInput.SubscribedClients());
     }
-    hstring namedId;
-    std::wstring cachedName;
-    std::chrono::steady_clock::time_point retryLookup{};
-    Windows::Foundation::IAsyncOperation<Windows::Devices::Enumeration::DeviceInformation> lookup{nullptr};
-    // Resolve only the current subscriber's name. A missing name must not block the mouse.
-    void resolve(Peer& current) {
-        using namespace Windows::Devices::Enumeration;
-        try {
-            if (current.id!=namedId) {
-                namedId=current.id;
-                cachedName.clear();
-                lookup=nullptr;
-                retryLookup={};
-            }
-            auto now=std::chrono::steady_clock::now();
-            if (!namedId.empty() && cachedName.empty() && !lookup && now>=retryLookup) {
-                retryLookup=now+3s;
-                lookup=DeviceInformation::CreateFromIdAsync(namedId,
-                    single_threaded_vector<hstring>(),DeviceInformationKind::AssociationEndpoint);
-            }
-            if (lookup && lookup.Status()!=Windows::Foundation::AsyncStatus::Started) {
-                auto op=std::exchange(lookup,nullptr);
-                auto device=op.GetResults();
-                if (device) {
-                    auto name=device.Name();
-                    for (wchar_t c : name) {
-                        if (c>=32 && !(c>=0x202a && c<=0x202e) && !(c>=0x2066 && c<=0x2069))
-                            cachedName+=c;
-                    }
-                }
-            }
-            current.name=cachedName;
-        } catch (...) { lookup=nullptr; }
+    Bindings const* directedSlots=nullptr;
+    static bool sameDevice(GattSubscribedClient const& client,hstring const& id,bool requireActive=false) {
+        if(!client || id.empty()) return false;
+        auto session=client.Session();
+        if(!session || (requireActive && life(session)!=GattSessionStatus::Active)) return false;
+        auto device=session.DeviceId();
+        return device && device.Id()==id;
     }
+    InputSet<GattSubscribedClient> subscriptions() const {
+        using Row=Channels<GattSubscribedClient>;
+        InputSet<GattSubscribedClient> all;
+        try {
+            all.scan(input.SubscribedClients(),&Row::report);
+            all.scan(bootInput.SubscribedClients(),&Row::boot);
+            if(keyInput) all.scan(keyInput.SubscribedClients(),&Row::keyboard);
+        } catch(hresult_error const&) {all.blocked=true;}
+        return all;
+    }
+    void verifyDirected(Peer const& peer,bool key,bool releasing) const {
+        const auto stale=[] {throw hresult_error(E_ABORT,L"设备订阅已变化，已停止发送");};
+        if(!directedSlots || !directedSlots->contains(peer.id)) stale();
+        auto client=key?peer.keyboardClient:peer.client;
+        if(!sameDevice(client,peer.id,true)) stale();
+        // Even if an unexpected third client just appeared, allow a neutral
+        // report to the original subscribed object so no modifier stays down.
+        // This branch only uses the overload addressed to that exact client.
+        if(releasing) return;
+        auto all=subscriptions();
+        if(!all.allowed(*directedSlots)) stale();
+        auto found=all.rows.find(peer.id);
+        if(found==all.rows.end()) stale();
+        auto const& row=found->second;
+        if((key?row.keyboard:peer.boot?row.boot:row.report).empty()) stale();
+        auto state=events->state(peer.id);
+        auto path=inputRoute(row.report,row.boot,row.keyboard,state.mode);
+        if(state.suspended || (key && !path.keyboard) ||
+           path.mouse!=(peer.boot?nm::hid::Channel::Boot:nm::hid::Channel::Report) ||
+           !valid(peer)) stale();
+    }
+    std::array<NameLookup,2> names{};
 public:
     Server() = default;
     Server(const Server&)=delete;
@@ -362,7 +495,7 @@ public:
                              std::span<const uint8_t>(neutral).first(nm::hid::wireSize(format,false)));
         auto reference=nm::hid::reference(format);
         ref=reportReference(input,reference);
-        auto changed=[e=events](auto const&, auto const&){ ++e->revision; };
+        auto changed=[e=events](auto const&, auto const&){ ++e->subscriptions; ++e->revision; };
         inputToken=input.SubscribedClientsChanged(changed);
         // Append Boot support without reordering the existing Report attributes.
         bootInput=characteristic(hid,0x2A33,Prop::Read|Prop::Notify,std::array<uint8_t,3>{});
@@ -429,6 +562,44 @@ public:
     }
     Ad advertisement() const { return hid.AdvertisementStatus(); }
     int adError() const { return events->adError.load(); }
+    PeerSet<Peer> peers(Bindings& slots) {
+        directedSlots=&slots;
+        PeerSet<Peer> result;
+        unsigned generation=events->subscriptions.load();
+        auto all=subscriptions();
+        Bindings next=slots;
+        if(!all.assign(next)) result.blocked=true;
+        for(unsigned i=0;i<2 && !result.blocked;++i) {
+            Peer& p=result.devices[i];
+            p.directed=true;
+            p.revision=events->revision.load(); // unbound peers use refresh()'s revision
+            auto const& id=next.ids[i];
+            if(id.empty()) continue;
+            auto state=events->state(id);
+            auto found=all.rows.find(id);
+            if(found==all.rows.end()) continue;
+            auto const& row=found->second;
+            auto route=inputRoute(row.report,row.boot,row.keyboard,state.mode);
+            if(route.mouse==nm::hid::Channel::None) continue;
+            p.id=id;
+            names[i].resolve(id,next.names[i]);
+            p.name=next.names[i];
+            p.revision=generation+state.generation;
+            p.stage=state.suspended?Stage::Suspended:Stage::Ready;
+            p.boot=route.mouse==nm::hid::Channel::Boot;
+            p.dual=!row.report.empty() && !row.boot.empty();
+            p.mapReads=state.progress.reads;
+            p.client=p.boot?row.boot.client:row.report.client;
+            p.keyboard=route.keyboard && !state.suspended;
+            if(p.keyboard) p.keyboardClient=row.keyboard.client;
+        }
+        if(result.blocked || generation!=events->subscriptions.load()) {
+            slots.pending={};
+            result.blocked=true;
+            for(auto& p:result.devices) {p=Peer{};p.stage=Stage::Multiple;p.revision=generation;}
+        } else slots=std::move(next);
+        return result;
+    }
     Peer peer() {
         Peer result;
         result.revision=events->revision.load();
@@ -436,7 +607,7 @@ public:
         auto boot=scanSubscribers(bootInput.SubscribedClients());
         auto keys=keySubscribers();
         auto id=regular.empty()?boot.id:regular.id;
-        if (id.empty() && !namedId.empty()) events->state(namedId);
+        if (id.empty() && !names[0].id.empty()) events->state(names[0].id);
         auto state=events->state(id);
         auto route=inputRoute(regular,boot,keys,state.mode);
         if (route.mouse==nm::hid::Channel::Multiple) result.stage=Stage::Multiple;
@@ -450,11 +621,14 @@ public:
             result.keyboard=route.keyboard && !state.suspended;
             if (result.keyboard) result.keyboardClient=keys.client;
         }
-        resolve(result);
+        names[0].resolve(result.id,result.name);
         return result;
     }
     bool valid(Peer const& peer) const {
-        return peer.client && peer.stage==Stage::Ready && peer.revision==events->revision.load();
+        if(!peer.client || peer.stage!=Stage::Ready) return false;
+        if(!peer.directed) return peer.revision==events->revision.load();
+        auto state=events->state(peer.id);
+        return !state.suspended && peer.revision==events->subscriptions.load()+state.generation;
     }
     std::optional<unsigned> notifyKeyboard(Peer const& peer,nm::KeyReport const& keys) const {
         const bool releasing=keys==nm::KeyReport{};
@@ -462,22 +636,24 @@ public:
         if (!keyInput || !peer.keyboard || !peer.keyboardClient || peer.id.empty()) stale();
         // The captured peer owns the exact subscribed client to which a key
         // went down. Never replace it with a new subscriber on reconnect.
-        auto session=peer.keyboardClient.Session();
-        if (life(session)!=GattSessionStatus::Active || session.DeviceId().Id()!=peer.id) stale();
-        auto subscribed=keySubscribers();
-        if (subscribed.unknown || subscribed.multiple || subscribed.id!=peer.id) stale();
-        if (!releasing) {
-            auto regular=scanSubscribers(input.SubscribedClients());
-            auto boot=scanSubscribers(bootInput.SubscribedClients());
-            auto state=events->state(peer.id);
-            if (state.suspended || !inputRoute(regular,boot,subscribed,state.mode).keyboard ||
-                !valid(peer)) stale();
+        if(peer.directed) verifyDirected(peer,true,releasing);
+        else {
+            if(!sameDevice(peer.keyboardClient,peer.id,true)) stale();
+            auto subscribed=keySubscribers();
+            if (subscribed.unknown || subscribed.multiple || subscribed.id!=peer.id) stale();
+            if (!releasing) {
+                auto regular=scanSubscribers(input.SubscribedClients());
+                auto boot=scanSubscribers(bootInput.SubscribedClients());
+                auto state=events->state(peer.id);
+                if (state.suspended || !inputRoute(regular,boot,subscribed,state.mode).keyboard ||
+                    !valid(peer)) stale();
+            }
         }
         auto result=finish(keyInput.NotifyValueAsync(bytes(keys),peer.keyboardClient),700ms);
         if (auto error=notifyError(result.Status(),bool(result.ProtocolError()));FAILED(error))
             throw hresult_error(error,L"Windows 未能发送键盘报告");
         auto receiver=result.SubscribedClient();
-        if (!receiver || receiver.Session().DeviceId().Id()!=peer.id)
+        if (!sameDevice(receiver,peer.id))
             throw hresult_error(E_FAIL,L"返回的键盘订阅设备不一致");
         if (!releasing && !valid(peer)) stale();
         if (auto detailed=result.try_as<IGattClientNotificationResult2>()) return detailed.BytesSent();
@@ -487,7 +663,11 @@ public:
         auto const& ch=peer.boot?bootInput:input;
         auto value=reportBytes(r,events->format,peer.boot);
         GattClientNotificationResult result{nullptr};
-        if (!probeOnly || keyInput) {
+        if (peer.directed) {
+            verifyDirected(peer,false,r==Report{});
+            result=finish(ch.NotifyValueAsync(value,peer.client),700ms);
+            if(r!=Report{} && !valid(peer)) throw hresult_error(E_ABORT,L"订阅已变化，已中止发送");
+        } else if (!probeOnly || keyInput) {
             // Real input, button-up and the X probe always use the selected client.
             result=finish(ch.NotifyValueAsync(value,peer.client),700ms);
         } else {
@@ -512,7 +692,7 @@ public:
         if (auto error=notifyError(result.Status(),bool(result.ProtocolError()));FAILED(error))
             throw hresult_error(error,L"Windows 未能发送蓝牙通知");
         auto receiver=result.SubscribedClient();
-        if (!receiver || receiver.Session().DeviceId().Id()!=peer.id)
+        if (!sameDevice(receiver,peer.id))
             throw hresult_error(E_FAIL,L"返回的鼠标订阅设备不一致");
         if (auto detailed=result.try_as<IGattClientNotificationResult2>()) return detailed.BytesSent();
         return {};

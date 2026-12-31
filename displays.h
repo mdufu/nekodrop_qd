@@ -8,6 +8,8 @@
 #include <string>
 #include <algorithm>
 #include <optional>
+#include <tuple>
+#include <utility>
 #include <mutex>
 #include <thread>
 #include <condition_variable>
@@ -23,8 +25,41 @@ struct Output {
     bool active=false, primary=false, amy=false;
     std::wstring mirror{};
 };
+// The mouse and the capture window use the live virtual desktop, not an
+// adapter's stored DEVMODE. Keep PnP identity separate from desktop geometry.
+struct DesktopMonitor {
+    std::wstring name;
+    RECT rect{};
+    bool primary=false;
+};
+inline BOOL CALLBACK collectMonitor(HMONITOR h,HDC,LPRECT,LPARAM context) {
+    MONITORINFOEXW m{};
+    m.cbSize=sizeof m;
+    if(!GetMonitorInfoW(h,&m) || !m.szDevice[0] || IsRectEmpty(&m.rcMonitor)) return FALSE;
+    auto& live=*reinterpret_cast<std::vector<DesktopMonitor>*>(context);
+    live.push_back({m.szDevice,m.rcMonitor,!!(m.dwFlags&MONITORINFOF_PRIMARY)});
+    return TRUE;
+}
+inline std::vector<DesktopMonitor> desktopMonitors() {
+    std::vector<DesktopMonitor> live;
+    if(!EnumDisplayMonitors(nullptr,nullptr,collectMonitor,reinterpret_cast<LPARAM>(&live)))
+        live.clear();
+    return live;
+}
+inline bool geometry(Output& out,const std::vector<DesktopMonitor>& live) {
+    const DesktopMonitor* match=nullptr;
+    for(auto& m:live) if(!_wcsicmp(out.name.c_str(),m.name.c_str())) {
+        if(match) return false;
+        match=&m;
+    }
+    if(!match || IsRectEmpty(&match->rect)) return false;
+    out.rect=match->rect;
+    out.primary=out.primary || match->primary;
+    return true;
+}
 inline std::vector<Output> outputs() {
     std::vector<Output> r;
+    const auto live=desktopMonitors();
     for (DWORD i=0;;++i) {
         DISPLAY_DEVICEW d{}; d.cb=sizeof d;
         if (!EnumDisplayDevicesW(nullptr,i,&d,0)) break;
@@ -50,15 +85,8 @@ inline std::vector<Output> outputs() {
                 pos=j+1;
             }
         }
-        DEVMODEW mode{}; mode.dmSize=sizeof mode;
-        out.active=(d.StateFlags&DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) &&
-            EnumDisplaySettingsExW(d.DeviceName,ENUM_CURRENT_SETTINGS,&mode,0) &&
-            mode.dmPelsWidth && mode.dmPelsHeight;
-        if (out.active) {
-            auto p=mode.dmPosition;
-            out.rect={p.x,p.y,p.x+LONG(mode.dmPelsWidth),p.y+LONG(mode.dmPelsHeight)};
-        }
-        if (out.active || out.amy) r.push_back(out);
+        out.active=!!(d.StateFlags&DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) && geometry(out,live);
+        if (out.active || out.amy || !out.mirror.empty()) r.push_back(out);
     }
     return r;
 }
@@ -146,6 +174,7 @@ struct State {
     RECT rect{}, neighbor{};
     std::vector<Edge> edges{};
     std::wstring owner{}, child{};
+    bool presetFailed=false; // Outcome only, does not change input geometry.
     bool operator==(const State& other) const {
         return mode==other.mode && side==other.side && error==other.error &&
             EqualRect(&rect,&other.rect) && EqualRect(&neighbor,&other.neighbor) &&
@@ -237,31 +266,113 @@ inline bool attached(const RECT& r, const RECT& anchor, int side) {
 
 // Re-evaluate the actual topology without moving anything. Never substitute
 // another adapter output, a newly attached second screen, or a mirrored screen.
-inline State layout(const std::vector<Output>& list, const std::wstring& owner,
+inline State ownedLayout(const std::vector<Output>& list, const std::wstring& owner,
                     const std::wstring& child, int preferred) {
-    auto x=single(list);
-    if(!x || !x->active || x->primary || owner.empty() || child.empty() ||
-       x->name!=owner || x->child!=child || IsRectEmpty(&x->rect) || !separate(list,x->rect))
+    const Output* x=nullptr;
+    for(const auto& candidate:list) if(candidate.name==owner) {
+        if(x) return State{Mode::Lost};
+        x=&candidate;
+    }
+    if(!x || !x->amy || !x->active || x->primary || owner.empty() || child.empty() ||
+       x->child!=child || IsRectEmpty(&x->rect) || !separate(list,x->rect))
         return State{Mode::Lost};
+    for(const auto& other:list) if(&other!=x && other.amy) {
+        RECT overlap{};
+        if(other.child==child || (other.active && IntersectRect(&overlap,&x->rect,&other.rect)))
+            return State{Mode::Lost};
+    }
     State result{Mode::On,0,2,x->rect,{}};
     result.owner=owner;
     result.child=child;
-    LONG longest=0;
     for(const auto& real:list) {
         const auto& a=real.rect;
         if(!real.active || real.amy || IsRectEmpty(&a)) continue;
         for(int side:{0,1,3,4}) if(attached(x->rect,a,side)) {
             result.edges.push_back({side,a});
-            LONG length=side<2 ? std::min(a.bottom,x->rect.bottom)-std::max(a.top,x->rect.top)
-                               : std::min(a.right,x->rect.right)-std::max(a.left,x->rect.left);
-            if(length>longest || (length==longest && side==preferred && result.side!=preferred)) {
-                result.side=side;
-                result.neighbor=a;
-                longest=length;
-            }
+        }
+    }
+    // Monitor enumeration order can change between the worker and UI checks.
+    std::sort(result.edges.begin(),result.edges.end(),[](const Edge& a,const Edge& b) {
+        return std::tie(a.side,a.monitor.left,a.monitor.top,a.monitor.right,a.monitor.bottom) <
+               std::tie(b.side,b.monitor.left,b.monitor.top,b.monitor.right,b.monitor.bottom);
+    });
+    LONG longest=0;
+    for(const auto& edge:result.edges) {
+        const auto& a=edge.monitor;
+        LONG length=edge.side<2 ? std::min(a.bottom,x->rect.bottom)-std::max(a.top,x->rect.top)
+                                : std::min(a.right,x->rect.right)-std::max(a.left,x->rect.left);
+        if(length>longest || (length==longest && edge.side==preferred && result.side!=preferred)) {
+            result.side=edge.side;
+            result.neighbor=a;
+            longest=length;
         }
     }
     return result.edges.empty()?State{Mode::Lost}:result;
+}
+inline State layout(const std::vector<Output>& list,const std::wstring& owner,
+                    const std::wstring& child,int preferred) {
+    if(!single(list)) return State{Mode::Lost};
+    return ownedLayout(list,owner,child,preferred);
+}
+
+// Keep the physical seam on the same edge, including user-placed monitors
+// above and below the PC. Never resize through another active monitor.
+inline std::optional<RECT> presetRect(const Output& x,const std::vector<Output>& list,
+                                     int side,LONG width,LONG height) {
+    auto prior=ownedLayout(list,x.name,x.child,side);
+    if(prior.mode!=Mode::On || !EqualRect(&prior.rect,&x.rect) ||
+       !attached(x.rect,prior.neighbor,side) || width<=0 || height<=0) return {};
+    auto left=side==1?x.rect.right-width:x.rect.left;
+    auto top=side==4?x.rect.bottom-height:x.rect.top;
+    // A partly offset screen may lose its seam when it shrinks.
+    if(side<2 && top+height<=prior.neighbor.top) top=prior.neighbor.top;
+    if(side>2 && left+width<=prior.neighbor.left) left=prior.neighbor.left;
+    RECT dest{left,top,left+width,top+height};
+    if(!attached(dest,prior.neighbor,side)) return {};
+    for(const auto& other:list) if(other.active && other.name!=x.name) {
+        RECT overlap{};
+        if(IntersectRect(&overlap,&dest,&other.rect)) return {};
+    }
+    return dest;
+}
+inline bool applyPreset(const Output& x,const std::vector<Output>& list,int preset,int side) {
+    if(!preset) return true; // Leave the current Windows mode untouched.
+    if((preset!=1 && preset!=2) || !x.amy || x.primary || !x.active) return false;
+    const auto stamp=attachmentTime(x.child);
+    if(!stamp) return false;
+    const auto original=ownedLayout(list,x.name,x.child,side);
+    if(original.mode!=Mode::On) return false;
+    for(int attempt=0;attempt<2;++attempt) {
+        const LONG w=preset==1?(attempt?900:1080):(attempt?1024:1600);
+        const LONG h=preset==1?(attempt?1600:1920):(attempt?768:1200);
+        auto dest=presetRect(x,list,side,w,h);
+        if(!dest) continue;
+        if(EqualRect(&*dest,&x.rect)) return true;
+        DEVMODEW dm{};
+        dm.dmSize=sizeof dm;
+        if(!EnumDisplaySettingsExW(x.name.c_str(),ENUM_CURRENT_SETTINGS,&dm,0)) return false;
+        dm.dmFields=DM_POSITION|DM_PELSWIDTH|DM_PELSHEIGHT|DM_DISPLAYORIENTATION;
+        dm.dmPosition={dest->left,dest->top};
+        dm.dmPelsWidth=w;
+        dm.dmPelsHeight=h;
+        dm.dmDisplayOrientation=preset==1?DMDO_90:DMDO_DEFAULT;
+        if(ChangeDisplaySettingsExW(x.name.c_str(),&dm,nullptr,CDS_TEST,nullptr)!=DISP_CHANGE_SUCCESSFUL)
+            continue;
+        auto live=outputs();
+        auto check=presetRect(x,live,side,w,h);
+        if(amyCount(live)!=amyCount(list) || !check || !EqualRect(&*check,&*dest) ||
+           ownedLayout(live,x.name,x.child,side)!=original || attachmentTime(x.child)!=stamp) return false;
+        if(ChangeDisplaySettingsExW(x.name.c_str(),&dm,nullptr,0,nullptr)!=DISP_CHANGE_SUCCESSFUL)
+            return false;
+        for(int i=0;i<18;++i) {
+            Sleep(50);
+            auto after=ownedLayout(outputs(),x.name,x.child,side);
+            if(after.mode==Mode::On && EqualRect(&after.rect,&*dest))
+                return attachmentTime(x.child)==stamp;
+        }
+        return false; // No second mode change after a partially applied one.
+    }
+    return false;
 }
 
 // Windows can remember a manual placement that the two side buttons cannot
@@ -275,8 +386,9 @@ inline bool keepInitialLayout(const State& observed, bool explicitChoice) {
 class Manager {
     std::mutex lock;
     std::condition_variable signal;
-    bool done=false;
+    bool done=false, rescan=false, checking=false;
     int wanted=2, applied=2, forced=-1;
+    int wantedPreset=0, appliedPreset=0;
     State current;
     std::wstring owned, child;
     bool plugged=false;
@@ -417,28 +529,51 @@ class Manager {
     State verify(int side) const {
         return sameAttachment()?layout(outputs(),owned,child,side):fail(Mode::Lost);
     }
+    State observe(const std::vector<Output>& list,int side) {
+        if(!sameAttachment()) return fail(Mode::Lost);
+        auto found=layout(list,owned,child,side);
+        if(found.mode==Mode::On || !attachedAt) return found;
+        // A modeset may renumber \\.\DISPLAYn. Keep the same monitor only
+        // when its unique PnP path, arrival and session receipt still agree.
+        auto x=single(list);
+        auto proof=DisplayClaim::value(owned,child,attachedAt);
+        if(!x || x->name==owned || x->child!=child || !claim.matches(proof)) return found;
+        auto candidate=layout(list,x->name,child,side);
+        if(candidate.mode!=Mode::On) return found;
+        Sleep(120);
+        if(layout(outputs(),x->name,child,side)!=candidate || !sameAttachment() ||
+           !claim.matches(proof)) return found;
+        owned=x->name;
+        claim.record(DisplayClaim::value(owned,child,attachedAt));
+        return candidate;
+    }
     void run() {
         std::unique_lock lk(lock);
-        auto requested=[&]{return done || wanted!=applied || forced==wanted;};
+        auto requested=[&]{return done || wanted!=applied || forced==wanted ||
+                                 (wanted!=2 && wantedPreset!=appliedPreset);};
         for (;;) {
             if (done) break;
             if (!requested()) {
                 // Wait out hotplug transitions. Never plug a second monitor to
                 // compensate for a temporarily missing or mirrored endpoint.
                 bool watch=current.mode==Mode::On || (plugged && current.mode==Mode::Lost);
+                if(!watch) rescan=false;
                 if(!watch && !refresh.pending()) {
                     signal.wait(lk,requested);
                     continue;
                 }
                 DWORD ms=refresh.pending()?refresh.delay(GetTickCount64()):750;
                 if(watch) ms=std::min<DWORD>(ms,750);
-                if(signal.wait_for(lk,std::chrono::milliseconds(ms),requested)) continue;
+                if(!rescan && signal.wait_for(lk,std::chrono::milliseconds(ms),
+                     [&]{return requested() || (watch && rescan);})) continue;
+                checking=std::exchange(rescan,false);
                 lk.unlock();
                 if(refresh.due(GetTickCount64())) taskbar::notify();
                 State next;
                 if(watch) {
                     auto list=outputs();
-                    next=sameAttachment()?layout(list,owned,child,applied):fail(Mode::Lost);
+                    next=observe(list,applied);
+                    next.presetFailed=current.presetFailed;
                     if(current.mode==Mode::On) {
                         lastSide=current.side;
                         lastRect=current.rect;
@@ -448,6 +583,7 @@ class Manager {
                         extend(list,lastSide==2?applied:lastSide);
                 }
                 lk.lock();
+                checking=false;
                 if(watch) {
                     if(next.mode==Mode::On && !EqualRect(&current.rect,&next.rect))
                         refresh.changed(GetTickCount64());
@@ -457,6 +593,8 @@ class Manager {
             }
             int goal=wanted;
             bool explicitChoice=forced==goal;
+            const int preset=goal==2?0:wantedPreset;
+            const bool sizeOnly=goal==applied && !explicitChoice && plugged;
             if(explicitChoice) forced=-1;
             current=fail(Mode::Waiting);
             lk.unlock();
@@ -464,8 +602,16 @@ class Manager {
             if(goal==2) {
                 if(!drop()) next=fail(Mode::Conflict);
             } else {
-                next=plugged?position(goal):open(goal,explicitChoice);
+                next=sizeOnly?observe(outputs(),goal):(plugged?position(goal):open(goal,explicitChoice));
                 if(next.mode!=Mode::On && next.mode!=Mode::Lost && plugged) drop();
+                if(preset && next.mode==Mode::On) {
+                    auto list=outputs();
+                    auto x=single(list);
+                    bool ok=x && matches(*x) && sameAttachment() && applyPreset(*x,list,preset,next.side);
+                    if(ok) refresh.changed(GetTickCount64());
+                    next=observe(outputs(),goal);
+                    next.presetFailed=!ok;
+                }
                 if(next.mode==Mode::On) {
                     lastSide=next.side;
                     lastRect=next.rect;
@@ -474,6 +620,7 @@ class Manager {
             }
             lk.lock();
             applied=goal;
+            appliedPreset=preset;
             current=next;
         }
         lk.unlock();
@@ -489,6 +636,17 @@ public:
     ~Manager() {
         { std::lock_guard guard(lock); done=true; signal.notify_all(); }
         worker.join();
+    }
+    bool idle() {
+        std::lock_guard guard(lock);
+        return wanted==2 && applied==2 && current.mode!=Mode::Waiting;
+    }
+    // Read back the user's layout. Never turn a display-change notification
+    // into an explicit request to move the monitor to the old left/right side.
+    void refreshLayout() {
+        std::lock_guard guard(lock);
+        rescan=true;
+        signal.notify_one();
     }
     // Called before update(side) on an explicit left/right button press.
     // A request alone must never enable a screen while the phone is offline.
@@ -508,16 +666,20 @@ public:
             signal.notify_one();
         }
     }
-    State update(int side) {
+    State update(int side,int preset=0) {
         std::lock_guard guard(lock);
         if(side<0 || side>2) side=2;
         if(forced!=side) forced=-1;
-        if(wanted!=side) {
+        preset=side==2?0:std::clamp(preset,0,2);
+        if(wanted!=side || wantedPreset!=preset) {
             wanted=side;
+            wantedPreset=preset;
             signal.notify_one();
         }
         // The requested placement and observed edge can legitimately differ.
-        if (current.mode==Mode::On && (applied!=side || forced==side)) return fail(Mode::Waiting);
+        if (current.mode==Mode::On && (rescan || checking || applied!=side || forced==side ||
+                                       appliedPreset!=wantedPreset))
+            return fail(Mode::Waiting);
         return current;
     }
 };

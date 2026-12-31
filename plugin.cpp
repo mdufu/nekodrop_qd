@@ -1,5 +1,7 @@
-// NPP v3 worker. Only NekoDrop renders controls. The companion runs in the background.
+// NPP v3 worker. NekoDrop renders the page. The optional buffer slider
+// is displayed by the desktop helper only on a foreground page request.
 #include "ipc.h"
+#include "buffer.h"
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <chrono>
@@ -97,9 +99,32 @@ struct View {
     nm::Info info;
     CopyState copy;
     bool troubleshooting;
+    bool dual;
+    std::array<int,2> presets;
+    bool pushBack;
+    int bufferLevel;
     bool operator==(const View&) const = default;
 
     bool stopped() const { return stage==Stage::Idle || stage==Stage::Error; }
+    bool layoutControls() const {
+        return mapped && detailsMapped && info.online && info.revision==nm::helperRevision;
+    }
+    bool canSetDual() const { return layoutControls() && stopped(); }
+    bool canSetPushBack() const {
+        return layoutControls() && stage!=Stage::Captured && stage!=Stage::Stopping && !info.testing;
+    }
+    bool canSetPreset(unsigned index) const {
+        return layoutControls() && (index==0 || (index==1 && dual)) &&
+               stage!=Stage::Captured && stage!=Stage::Stopping && !info.testing;
+    }
+    bool connected() const {
+        return stage==Stage::Ready || stage==Stage::Captured || stage==Stage::Suspended;
+    }
+    bool twoScreens() const { return info.dualMode && (info.two || info.side2!=2) && !stopped() && side!=2; }
+    bool canPosition(int next) const {
+        return mapped && stage!=Stage::Captured && stage!=Stage::Stopping && !info.testing &&
+               (next==2 || !twoScreens());
+    }
     bool canInstallDriver() const {
         return mapped && detailsMapped && info.online && info.revision==nm::helperRevision &&
                nm::canInstall(info.driver) && nm::safeSetupStage(stage) && !info.testing;
@@ -134,25 +159,36 @@ struct View {
         case Command::Quit: return stopped() && (info.online || !detailsMapped);
         case Command::LoginOn: return canSetLogin() && !info.login;
         case Command::LoginOff: return canSetLogin() && info.login;
+        case Command::BufferSlider: return canSetPushBack() && pushBack;
+        case Command::RefreshLayout:
+            return layoutControls() && side!=2 && !info.testing &&
+                   (stage==Stage::Ready || stage==Stage::Suspended);
         default: return false;
         }
     }
 
-    const wchar_t* movement() const {
-        if(info.testing) return L"正在测试指针，请留意手机上是否有移动。";
+    std::wstring direction(int edge) const {
+        if(edge<0 || edge>4 || edge==2) return L"虚拟屏尚未就绪。";
+        static constexpr wchar_t enter[]=L"右左 下上",back[]=L"左右 上下";
+        std::wstring result=L"向";
+        result+=enter[edge];
+        result+=L"滑入，";
+        if(info.revision>=9 && !pushBack) return result+L"按 Esc 返回。";
+        result+=L"向";
+        result+=back[edge];
+        return result+(info.revision>=9?L"持续推回。":L"持续推回约半秒。");
+    }
+    std::wstring movement() const {
+        if(info.testing) return L"正在测试指针，请留意当前设备上是否有移动。";
         if(info.notice==1) return L"手动接管失败。请保持 NekoDrop 在前台，松开鼠标按键后重试。";
-        if(info.notice==5) return L"已检测到其他或无法核实的虚拟屏。可用「手动接管」，按 Esc 退出。";
+        if(info.notice==5) return L"无法确认虚拟屏归属，已暂停自动滑入。可用「手动接管」，按 Esc 退出。";
         if(side==2) return L"虚拟屏已关闭。手动接管后按 Esc 退出。";
         if(nm::canInstall(info.driver)) return L"自动跨屏需安装随附的驱动，也可直接用「手动接管」。";
-        if(info.notice==3) return L"虚拟屏未就绪，详见下方「鼠标」。可先用手动接管。";
+        if(info.notice==3) return L"虚拟屏未就绪，详见下方「虚拟屏」。可先用手动接管。";
         if(!info.online) return L"滑入虚拟屏即可控制，按 Esc 回电脑。";
-        switch(info.side) {
-        case 0:return L"向右滑入，向左持续推回。按 Esc 退出。";
-        case 1:return L"向左滑入，向右持续推回。按 Esc 退出。";
-        case 3:return L"向下滑入，向上持续推回。按 Esc 退出。";
-        case 4:return L"向上滑入，向下持续推回。按 Esc 退出。";
-        default:return L"正在准备虚拟屏。手动接管后按 Esc 退出。";
-        }
+        if(info.dualMode) return L"滑入哪块屏就控制哪台设备。手动接管和测试仅用于当前设备。按 Esc 返回。";
+        if(info.side==2) return L"正在准备虚拟屏。手动接管后按 Esc 退出。";
+        return direction(info.side);
     }
     std::wstring driverHint() const {
         if(info.notice==7) return L"请保持 NekoDrop 在前台，再点「安装驱动」。";
@@ -172,6 +208,8 @@ struct View {
         case DriverState::Installed:return L"已安装，正在等待 Windows 启动驱动。";
         default:break;
         }
+        if(info.notice==5 && side!=2)
+            return L"现有虚拟屏可能由旧版助手或远程桌面创建。请先在原程序中关闭该虚拟屏，再点「重新识别」。";
         if(info.notice==3 && side!=2) {
             switch(info.displayError) {
             case ERROR_NOT_FOUND:return L"未找到驱动接口，请等待驱动就绪后再点一次「左侧」或「右侧」。";
@@ -186,7 +224,7 @@ struct View {
         return {};
     }
     const wchar_t* keyboardHint() const {
-        if (typing()) return L"按键正在发往手机。按 Esc 返回电脑。";
+        if (typing()) return L"按键正在发往当前设备。按 Esc 返回电脑。";
         if (!info.online) return L"未收到助手详情。请检查是否正在运行旧版助手。";
         if (!info.keyboardCapable) return L"当前仅支持鼠标。请退出旧版助手，再从插件目录启动新版。";
         if (!keyboard) return stopped()?L"默认关闭。开启后，接管时出现绿色提示即可在手机上输入。":L"键盘留在电脑。先停止服务，打开此开关，再开始广播。";
@@ -199,15 +237,46 @@ struct View {
             return L"键盘留在电脑。";
         return L"手机连接键盘后，接管鼠标时按键才会发往手机。按 Esc 返回电脑。";
     }
-    std::wstring device() const {
+    static std::wstring deviceName(const std::wstring& s) {
         // Use only a compact display name. Never surface a device path or address.
-        const auto& s=info.target;
         if(s.empty() || s.size()>28 || s.find_first_of(L":#\\{}")!=s.npos) return L"";
         if(std::all_of(s.begin(),s.end(),[](wchar_t c){
             return (c>=L'0'&&c<=L'9') || (c>=L'a'&&c<=L'f') || (c>=L'A'&&c<=L'F') || c==L'-';
         })) return L"";
         for(auto c:s) if(c<32 || c==127 || (c>=0x202a && c<=0x202e) || (c>=0x2066 && c<=0x2069)) return L"";
         return L" · "+s;
+    }
+    std::wstring slotTitle(unsigned index) const {
+        const auto label=index==0?L"设备 1":L"设备 2";
+        return info.names[index]==label?std::wstring(label):label+deviceName(info.names[index]);
+    }
+    std::wstring device() const {
+        return info.dualMode?L" · "+slotTitle(info.slot):deviceName(info.target);
+    }
+    JsonObject deviceStatus(unsigned index) const {
+        const auto edge=index==0?info.side:info.side2;
+        const std::wstring hint=stage==Stage::Multiple?L"输入已锁定。":
+            !info.ready[index]?(index==1 && !info.two?L"等待第二台设备连接。":L"等待设备连接。"):
+            side==2?L"已连接，虚拟屏已关闭。":
+            edge!=2?direction(edge):
+            info.notice==5?L"已连接，无法确认现有虚拟屏的归属。":
+            nm::canInstall(info.driver) || info.driver==DriverState::Problem?L"已连接，请检查下方的虚拟屏驱动。":
+            info.notice==3?L"已连接，请在 Windows 显示设置中检查扩展屏和相接边缘。":
+            L"已连接，正在准备虚拟屏。";
+        return row(slotTitle(index).c_str(),hint.c_str());
+    }
+    const wchar_t* exitReason() const {
+        using nm::ExitCause;
+        if(info.revision<9) return nullptr;
+        switch(ExitCause(info.notice)) {
+        case ExitCause::Push:return L"连续推回";
+        case ExitCause::User:return L"主动退出";
+        case ExitCause::Focus:return L"窗口或焦点变化";
+        case ExitCause::Session:return L"设备连接或输入会话变化";
+        case ExitCause::Layout:return L"显示布局改变";
+        case ExitCause::Pointer:return L"鼠标输入中断";
+        default:return nullptr;
+        }
     }
     JsonObject stats() const {
         std::wstring heading=info.boot?L"HID Boot":L"HID Report";
@@ -216,6 +285,7 @@ struct View {
             heading+=L" · 滚轮 "+std::to_wstring(info.wheelSteps)+L" 格";
         auto text=L"输入 "+std::to_wstring(info.accepted)+L"   已提交 "+std::to_wstring(info.delivered)+
             L"   失败 "+std::to_wstring(info.failures)+L"   映射读取 "+std::to_wstring(info.mapReads)+L" 次";
+        if(const auto why=exitReason()) text.append(L"   上次返回 · ").append(why);
         return row(heading.c_str(),text.c_str());
     }
     JsonObject status() const {
@@ -232,13 +302,15 @@ struct View {
             if(info.recoveries) return row(L"正在恢复蓝牙鼠标",L"等待电脑蓝牙恢复。点「停止服务」可取消重试。");
             return row(L"正在启动服务", L"等待 Windows 启用蓝牙鼠标。");
         case Stage::Pairing: return row(L"正在广播", L"等待手机连接。已配对的设备靠近后，请先唤醒屏幕。");
-        case Stage::Ready: return row(((info.keyboard?L"键鼠已连接":L"1 台设备已订阅鼠标输入")+device()).c_str(),movement());
+        case Stage::Ready: return row(((info.keyboard?L"键鼠已连接":info.dualMode?L"鼠标已连接":L"1 台设备已订阅鼠标输入")+device()).c_str(),movement().c_str());
         case Stage::Captured:
-            if (typing()) return row((L"正在使用键鼠控制"+device()).c_str(),L"键盘已切到手机，按 Esc 返回电脑。");
+            if (typing()) return row((L"正在使用键鼠控制"+device()).c_str(),L"按 Esc 返回电脑。");
             if (keyboard) return row((L"仅鼠标正在控制"+device()).c_str(),L"键盘留在电脑，按 Esc 释放鼠标。");
             return row((L"仅鼠标正在控制"+device()).c_str(),L"键盘跟随已关闭，按键留在电脑。按 Esc 释放鼠标。");
         case Stage::Suspended: return row(L"设备已暂停输入", L"请唤醒设备并检查蓝牙连接。");
-        case Stage::Multiple: return row(L"输入已锁定", L"请断开其他设备，只保留要控制的那一台。");
+        case Stage::Multiple: return row(L"输入已锁定",info.dualMode?
+            L"第三台设备接入后会暂停输入。请断开额外设备，或停止服务后重新广播以更换设备。":
+            L"请断开其他设备，只保留要控制的那一台。");
         case Stage::Error: {
             wchar_t text[128]{};
             swprintf_s(text, L"错误 0x%08lX。请检查蓝牙后重新广播。", DWORD(error));
@@ -275,6 +347,85 @@ struct View {
         return rows;
     }
 
+    static constexpr const wchar_t* presetIds[2][3]={
+        {L"size1Windows",L"size1Phone",L"size1Pad"},
+        {L"size2Windows",L"size2Phone",L"size2Pad"}
+    };
+    void addPreset(JsonArray& rows,unsigned index) const {
+        const auto title=!dual?L"虚拟屏尺寸":index==0?L"设备 1 的尺寸":L"设备 2 的尺寸";
+        const auto preset=presets[index];
+        const auto failed=index==0?info.presetFailed:info.presetFailed2;
+        const auto disabled=!canSetPreset(index);
+        const auto hint=failed && preset?L"驱动或当前布局不支持此尺寸，已沿用原尺寸。":
+            !index?L"蓝牙键鼠无法读取屏幕尺寸。手机约为 9∶16，平板约为 4∶3。「沿用 Windows」保留当前尺寸。":L"";
+        addTabs(rows,title,{
+            button(presetIds[index][0],L"沿用 Windows",preset==0,disabled),
+            button(presetIds[index][1],L"手机竖屏",preset==1,disabled),
+            button(presetIds[index][2],L"平板横屏",preset==2,disabled)
+        },hint);
+    }
+
+    JsonArray screens() const {
+        JsonArray rows;
+        const auto hintDriver=driverHint();
+        if(!hintDriver.empty()) {
+            auto drive=row(L"虚拟屏驱动",hintDriver.c_str());
+            if(canInstallDriver()) drive.SetNamedValue(L"buttons",list({button(L"installDriver",L"安装驱动",true)}));
+            rows.Append(drive);
+        }
+        if(layoutControls()) {
+            auto hint=stopped()?L"需蓝牙支持同时连接。两台设备按接入顺序各占一块虚拟屏，第三台接入会暂停输入。":
+                      dual?L"本轮广播按连接顺序固定两台设备。第三台接入会暂停输入。停止服务后可关闭。":
+                           L"如需分别控制 iPhone 和 iPad，请先停止服务再开启。";
+            rows.Append(obj({{L"kind",str(L"switch")},{L"id",str(L"dualMode")},{L"title",str(L"双设备模式")},
+                {L"ariaLabel",str(L"双设备模式")},{L"hint",str(hint)},
+                {L"checked",flag(dual)},{L"disabled",flag(!canSetDual())}}));
+        }
+        // Once connected only advertise a live, verified edge. The saved side
+        // is the initial placement preference and may no longer be accurate.
+        const int position=side==2?2:stopped() || stage==Stage::Offline || stage==Stage::Pairing?side:
+                           connected() && info.online?info.side:2;
+        std::wstring layoutHint;
+        if(twoScreens()) layoutHint=L"两块虚拟屏均可单独调整。";
+        else if(!connected()) layoutHint=L"设备连接后才会创建虚拟屏。";
+        else if(position==3) layoutHint=L"当前在下方。";
+        else if(position==4) layoutHint=L"当前在上方。";
+        else if(position==2 && side!=2) layoutHint=L"尚未识别入口。";
+        layoutHint+=L"在 Windows「设置 → 系统 → 显示」中拖动虚拟屏并点「应用」。从两屏相接的边缘滑出即可接管。";
+        if(info.revision==8) layoutHint+=L"持续推回约半秒或按 Esc 返回。";
+        addTabs(rows,L"虚拟屏位置",{
+            button(L"right",L"右侧",position==0,!canPosition(0)),
+            button(L"left",L"左侧",position==1,!canPosition(1)),
+            button(L"off",L"关闭",side==2,!canPosition(2))
+        },layoutHint.c_str());
+        if(allows(Command::RefreshLayout)) {
+            auto refresh=row(L"重新识别入口",L"在 Windows 调整排列后未生效时使用。保留当前屏幕位置。");
+            refresh.SetNamedValue(L"buttons",list({button(L"refreshLayout",L"重新识别")}));
+            rows.Append(refresh);
+        }
+        if(layoutControls()) {
+            auto hint=pushBack?L"朝电脑所在方向持续推动鼠标或按 Esc 返回。关闭后只用 Esc 返回。":
+                               L"按 Esc 返回电脑。蓝牙断开或焦点变化时仍会自动退出。";
+            rows.Append(obj({{L"kind",str(L"switch")},{L"id",str(L"pushBack")},{L"title",str(L"连续推回电脑")},
+                {L"ariaLabel",str(L"连续推回电脑")},{L"hint",str(hint)},
+                {L"checked",flag(pushBack)},{L"disabled",flag(!canSetPushBack())}}));
+            const nm::ReturnBuffer limit{bufferLevel};
+            const auto bufferHint=std::to_wstring(limit.ms())+L" 毫秒 · "+std::to_wstring(limit.pixels())+
+                                  L" 像素。调小更容易返回，调大可减少误退。";
+            auto bufferRow=row(L"返回缓冲",bufferHint.c_str());
+            const bool adjustable=allows(Command::BufferSlider);
+            auto adjust=button(L"bufferSlider",L"调节",false,!adjustable);
+            auto reset=button(L"bufferDefault",L"默认",false,!adjustable || bufferLevel==nm::Link::defaultBufferLevel);
+            adjust.SetNamedValue(L"ariaLabel",str(L"调节返回缓冲"));
+            reset.SetNamedValue(L"ariaLabel",str(L"恢复默认返回缓冲"));
+            bufferRow.SetNamedValue(L"buttons",list({adjust,reset}));
+            rows.Append(bufferRow);
+            addPreset(rows,0);
+            if(dual) addPreset(rows,1);
+        }
+        return rows;
+    }
+
     JsonObject page() const {
         auto summary = status();
         JsonArray controls;
@@ -298,30 +449,19 @@ struct View {
             connection.Append(row(L"旧版助手仍在运行",L"可继续使用已有功能。要切换新版，请停止服务，在下方关闭旧版登录启动并退出助手，再按提示启动新版。"));
         else if(info.online && info.revision>nm::helperRevision)
             connection.Append(row(L"后台助手较新",L"建议将轻点插件更新到与助手相同的版本。"));
+        if(info.dualMode && (connected() || stage==Stage::Multiple || stage==Stage::Pairing)) {
+            connection.Append(deviceStatus(0));
+            connection.Append(deviceStatus(1));
+        }
         if (stage==Stage::Ready) {
             auto action = row(L"指针测试",L"iPhone 需开启「辅助触控」。只移动指针，不会点击。");
             action.SetNamedValue(L"buttons",list({button(L"test",L"测试指针",false,!allows(Command::Test))}));
             connection.Append(action);
         }
-        if(radio!=Radio::Denied && info.online && (stage==Stage::Ready || stage==Stage::Captured)) connection.Append(stats());
-        else connection.Append(radioInfo);
+        const bool active=radio!=Radio::Denied && info.online && (stage==Stage::Ready || stage==Stage::Captured);
+        if(active || exitReason()) connection.Append(stats());
+        if(!active) connection.Append(radioInfo);
         JsonArray pointer;
-        const auto hintDriver=driverHint();
-        if(!hintDriver.empty()) {
-            auto drive=row(L"虚拟屏驱动",hintDriver.c_str());
-            if(canInstallDriver()) drive.SetNamedValue(L"buttons",list({button(L"installDriver",L"安装驱动",true)}));
-            pointer.Append(drive);
-        }
-        const int position=side!=2 && info.online && info.side!=2 ? info.side : side;
-        std::wstring layoutHint=position==3?L"当前在下方。":position==4?L"当前在上方。":L"";
-        if(stage!=Stage::Ready && stage!=Stage::Captured && stage!=Stage::Suspended)
-            layoutHint+=L"手机连接后才会创建虚拟屏。";
-        layoutHint+=L"在 Windows「设置 → 系统 → 显示」中拖动虚拟屏并点「应用」。从两屏相接的边缘滑出即可进入手机。";
-        addTabs(pointer,L"虚拟屏位置",{
-            button(L"right",L"右侧",position==0,!mapped),
-            button(L"left",L"左侧",position==1,!mapped),
-            button(L"off",L"关闭",side==2,!mapped)
-        },layoutHint.c_str());
         addTabs(pointer,L"指针速度",{
             button(L"slow",L"慢速",speed==0,!mapped),
             button(L"normal",L"标准",speed==1,!mapped),
@@ -370,7 +510,10 @@ struct View {
             assistant.Append(quit);
         }
         auto sections = list({section(stage==Stage::Offline?L"开始使用":L"连接",connection)});
-        if (mapped) sections.Append(section(L"鼠标",pointer));
+        if (mapped) {
+            sections.Append(section(L"虚拟屏",screens()));
+            sections.Append(section(L"鼠标",pointer));
+        }
         if (stage!=Stage::Offline) {
             sections.Append(section(L"键盘",keys));
             sections.Append(section(L"后台助手",assistant));
@@ -430,7 +573,7 @@ class Worker {
         return {stage,radio,link.error(),link.speed(),link.side(),link.reverse(),link.mapped(),link.detailsMapped(),
                 Clock::now()<busyUntil,link.mapCtrl(),link.keyboard(),link.autoBroadcast(),link.paused(),
                 stage==Stage::Offline ? nm::Info{} : link.info(),
-                copy,troubleshooting};
+                copy,troubleshooting,link.dualMode(),{link.preset(0),link.preset(1)},link.pushBack(),link.buffer()};
     }
     void autoStart(const View& v) {
         // One attempt per attachment. Never restart a service stopped by a lock,
@@ -509,9 +652,31 @@ class Worker {
         }
         else if (page && (id==L"right" || id==L"left" || id==L"off")) {
             int next=id==L"right" ? 0 : id==L"left" ? 1 : 2;
+            if(!view.canPosition(next) || !shown || !shown->canPosition(next)) return;
             link.side(next);
             if(next<2 && link.side()==next && view.info.online && view.info.side!=next &&
-               (view.stage==Stage::Ready || view.stage==Stage::Captured)) send(Command::Reposition);
+               view.stage==Stage::Ready) send(Command::Reposition);
+        }
+        else if(page && id==L"dualMode" && view.canSetDual() && shown && shown->canSetDual() &&
+                msg.HasKey(L"checked") && msg.GetNamedValue(L"checked").ValueType()==JsonValueType::Boolean)
+            link.dualMode(msg.GetNamedBoolean(L"checked"));
+        else if(page && id==L"pushBack" && view.canSetPushBack() && shown && shown->canSetPushBack() &&
+                msg.HasKey(L"checked") && msg.GetNamedValue(L"checked").ValueType()==JsonValueType::Boolean)
+            link.pushBack(msg.GetNamedBoolean(L"checked"));
+        else if(page && id==L"bufferDefault" && shown && view.allows(Command::BufferSlider) &&
+                shown->allows(Command::BufferSlider) && view.bufferLevel!=nm::Link::defaultBufferLevel &&
+                shown->bufferLevel!=nm::Link::defaultBufferLevel)
+            link.buffer(nm::Link::defaultBufferLevel);
+        else if(page && shown && std::wstring_view(id).starts_with(L"size")) {
+            for(unsigned index=0;index<2;++index) {
+                if(!view.canSetPreset(index) || !shown->canSetPreset(index)) continue;
+                for(int value=0;value<3;++value) {
+                    if(id==View::presetIds[index][value]) {
+                        link.preset(index,value);
+                        return;
+                    }
+                }
+            }
         }
         else if(page && id==L"autoBroadcast" && view.canSetAuto() && shown && shown->canSetAuto() &&
                 msg.HasKey(L"checked") && msg.GetNamedValue(L"checked").ValueType()==JsonValueType::Boolean) {
@@ -535,6 +700,8 @@ class Worker {
             if (id==L"release") cmd=Command::Release;
             if (page && id==L"test") cmd=Command::Test;
             if (page && id==L"grab") cmd=Command::Grab;
+            if (page && id==L"refreshLayout") cmd=Command::RefreshLayout;
+            if (page && id==L"bufferSlider") cmd=Command::BufferSlider;
             if (page && id==L"exit") cmd=Command::Quit;
             if (page && id==L"login" && msg.HasKey(L"checked") &&
                 msg.GetNamedValue(L"checked").ValueType()==JsonValueType::Boolean)

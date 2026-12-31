@@ -9,7 +9,8 @@ class KeyFocus {
     Engine<>& engine;
     KeyboardState state;
     unsigned session=0;
-    bool shown=false, subscribed=false, active=false, stop=false;
+    bool shown=false, subscribed=false, active=false;
+    ExitCause stop=ExitCause::None;
     HHOOK route{};
     static inline KeyFocus* current=nullptr; // same UI thread as the mouse
     void repaint() {
@@ -21,34 +22,36 @@ class KeyFocus {
         if(route) UnhookWindowsHookEx(std::exchange(route,nullptr));
         state.reset();
     }
-    void abortInput() {
-        if(!shown || stop) return;
-        stop=true;
+    void abortInput(ExitCause cause) {
+        if(!shown || stop!=ExitCause::None) return;
+        stop=cause;
         detach();
-        engine.release();
+        // The UI thread routes a physical Escape through the active portal.
+        // Focus loss and invalid sessions always cancel immediately.
+        if(cause!=ExitCause::User) engine.release();
         PostMessageW(main,WM_NULL,0,0);
     }
     bool ownsPointer() const {
         POINT p{};
-        return shown && !stop && subscribed && prior && GetForegroundWindow()==prior &&
+        return shown && stop==ExitCause::None && subscribed && prior && GetForegroundWindow()==prior &&
                IsWindowVisible(badge) && GetCursorPos(&p) && WindowFromPoint(p)==surface;
     }
     static LRESULT CALLBACK redirect(int code,WPARAM w,LPARAM l) {
         auto self=current;
         if(code==HC_ACTION && self && self->active) {
             if(!self->ownsPointer()) {
-                self->abortInput();
+                self->abortInput(ExitCause::Focus);
             } else {
                 const auto& ev=*reinterpret_cast<KBDLLHOOKSTRUCT const*>(l);
                 switch(routePhysicalKey(self->state,true,ev.vkCode,ev.scanCode,ev.flags)) {
                 case KeyAction::Exit:
-                    self->abortInput();
+                    self->abortInput(ev.vkCode==VK_ESCAPE?ExitCause::User:ExitCause::Focus);
                     if(ev.vkCode==VK_ESCAPE) return 1;
                     break;
                 case KeyAction::Forward:
                     // Only enqueue a HID state. The BLE worker checks the session
                     // and receiver again and does all asynchronous sending.
-                    if(!self->engine.sendKeys(self->session,self->state.report())) self->abortInput();
+                    if(!self->engine.sendKeys(self->session,self->state.report())) self->abortInput(ExitCause::Session);
                     return 1;
                 case KeyAction::Consume: return 1;
                 case KeyAction::Local: break;
@@ -84,7 +87,7 @@ class KeyFocus {
         if(self) switch(msg) {
         case WM_PAINT: self->paint();return 0;
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-        case WM_CLOSE: self->abortInput();return 0;
+        case WM_CLOSE: self->abortInput(ExitCause::Focus);return 0;
         }
         return DefWindowProcW(h,msg,w,l);
     }
@@ -105,7 +108,7 @@ public:
     explicit KeyFocus(Engine<>& value):engine(value) {}
     ~KeyFocus(){end();if(badge) DestroyWindow(badge);}
     bool open() const {return shown;}
-    bool cancelled() const {return stop;}
+    ExitCause cancelled() const {return stop;}
     bool typing() const {return active && ownsPointer();}
     bool begin(HWND owner,HWND mouseWindow,Snapshot const& s,bool mapCtrl) {
         if(shown || !mouseWindow || s.stage!=Stage::Captured || !create()) return false;
@@ -132,7 +135,7 @@ public:
     void end() {
         detach();
         if(!shown) return;
-        shown=false;stop=false;
+        shown=false;stop=ExitCause::None;
         ShowWindow(badge,SW_HIDE);
         prior=surface=nullptr;
     }

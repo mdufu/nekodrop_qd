@@ -17,12 +17,15 @@ class DisplayClaim {
     std::wstring slot;
     static constexpr wchar_t path[]=L"Software\\NekoMouse\\Session";
 public:
-    DisplayClaim() {
+    enum class Scope { Single, DualFirst, DualSecond };
+    explicit DisplayClaim(Scope scope=Scope::Single) {
         TOKEN_STATISTICS stats{};
         DWORD n{};
         if(GetTokenInformation(GetCurrentProcessToken(),TokenStatistics,&stats,sizeof stats,&n)) {
             slot=L"Display-"+std::to_wstring(stats.AuthenticationId.HighPart)+L"-"+
                  std::to_wstring(stats.AuthenticationId.LowPart);
+            if(scope==Scope::DualFirst) slot+=L"-Dual-1";
+            if(scope==Scope::DualSecond) slot+=L"-Dual-2";
         }
     }
     static std::wstring value(const std::wstring& owner,const std::wstring& child,ULONGLONG arrival) {

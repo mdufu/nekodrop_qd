@@ -21,6 +21,12 @@ struct Snapshot {
     unsigned motionIntervalMs=0, wheelSteps=0;
     unsigned recoveries=0;
     bool keyboard=false;
+    bool two=false;
+    unsigned slot=0;
+    std::array<std::wstring,2> names{};
+    std::array<bool,2> ready{};
+    bool blocked=false;
+    Travel travel{};
     bool operator==(const Snapshot&) const = default;
 };
 
@@ -84,8 +90,18 @@ class Engine {
     std::condition_variable cv;
     Snapshot view;
     bool quit=false, running=false, neutral=false, notifying=false;
+    bool multi=false;
+    std::optional<unsigned> requested;
     hid::Format format=hid::Format::Wheel;
     std::optional<Report> wake;
+    // Only a deliberate Esc during virtual-screen capture can start this.
+    // The worker releases every held button and modifier before the first step.
+    struct Park {
+        Report step{};
+        Clock::time_point deadline{};
+        int remaining=16;
+    };
+    std::optional<Park> parking;
     unsigned priorButtons=0, testStep=0;
     Clock::time_point testDue{};
     Clock::time_point priorMotion{};
@@ -95,10 +111,11 @@ class Engine {
     bool beginLocked(unsigned session) {
         // Do not charge a late completion to a newly started test or capture.
         if (!running || view.stage!=Stage::Ready || session!=view.session ||
-            neutral || notifying || view.testing) return false;
+            neutral || notifying || view.testing || requested || view.blocked) return false;
         reports.reset();
         priorButtons=0;
         view.accepted=view.delivered=view.failures=0;
+        view.travel={};
         view.sentBytes=0;
         view.motionIntervalMs=view.wheelSteps=meanUs=0;
         priorMotion={};
@@ -109,6 +126,7 @@ class Engine {
         using namespace std::chrono_literals;
         view.wheelSteps+=report[3]<128 ? unsigned(report[3]) : 256u-report[3];
         if(!report[1] && !report[2]) return;
+        view.travel.add(report);
         auto delta=finished-priorMotion;
         if(priorMotion!=Clock::time_point{} && delta<=120ms) {
             auto us=unsigned(std::chrono::duration_cast<std::chrono::microseconds>(delta).count());
@@ -118,6 +136,7 @@ class Engine {
         priorMotion=finished;
     }
     void resetLocked() {
+        parking.reset();
         view.testing=false;
         wake.reset();
         if (view.stage==Stage::Captured) {
@@ -126,11 +145,19 @@ class Engine {
         }
         reports.reset();
     }
+    void switchLocked(unsigned slot) {
+        resetLocked();
+        ++view.session;
+        requested=slot;
+        view.stage=Stage::Starting;
+        view.keyboard=false;
+        cv.notify_all();
+    }
     bool active() {
         std::lock_guard lk(mu);
         return running;
     }
-    void session(unsigned& retries,bool& previouslyLive) {
+    void session(unsigned& retries,bool& previouslyLive,ble::Bindings& slots) {
         using namespace std::chrono_literals;
         Server server;
         server.build(format);
@@ -178,25 +205,54 @@ class Engine {
             }
         };
         auto release=[&] {
+            bool ok=bool(target.client);
             if (target.client) {
-                try { send(Report{}); } catch (...) {}
+                try { send(Report{}); } catch (...) {ok=false;}
                 if(keyHeld) {
-                    try { sendKey(KeyReport{}); } catch (...) {}
+                    try { sendKey(KeyReport{}); } catch (...) {ok=false;}
                     keyHeld=false;
                 }
             }
+            return ok;
         };
         try {
             for (;;) {
                 std::optional<Report> packet;
                 std::optional<KeyReport> keys;
-                bool clear=false, end=false, testing=false, waking=false, livePending=false;
+                bool clear=false, end=false, testing=false, waking=false, livePending=false, parkingStep=false;
+                unsigned selected=0;
+                if(multi) {
+                    std::unique_lock guard(mu);
+                    if(requested) {
+                        // A handoff happens strictly after all in-flight reports
+                        // and the old slot's key/button ups on this same MTA.
+                        if(std::exchange(neutral,false)) {
+                            notifying=true;
+                            guard.unlock();
+                            release();
+                            guard.lock();
+                            notifying=false;
+                        }
+                        if(!running) return;
+                        view.slot=*requested;
+                        requested.reset();
+                        target=Peer{};
+                    }
+                    selected=view.slot;
+                }
                 const auto ad=server.advertisement();
                 const bool limited=ad==ble::Ad::StartedWithoutAllAdvertisementData;
                 const bool advertising=ad==ble::Ad::Started || limited;
-                auto peer=server.peer();
+                ble::PeerSet<Peer> peers;
+                if(multi) {
+                    if constexpr(requires {server.peers(slots);}) peers=server.peers(slots);
+                    else peers.blocked=true;
+                    if(peers.blocked) for(auto& p:peers.devices) p.stage=Stage::Multiple;
+                } else peers.devices[0]=server.peer();
+                auto& peer=peers.devices[selected];
+                const bool connected=peer.client || (multi && (peers.blocked || peers.devices[1-selected].client));
                 auto now=Clock::now();
-                if (advertising || peer.client) {
+                if (advertising || connected) {
                     previouslyLive=true;
                     deadline=now+Times::adGrace;
                     if (healthy==Clock::time_point{}) healthy=now;
@@ -204,10 +260,10 @@ class Engine {
                 } else {
                     healthy={};
                 }
-                if (!advertising && !peer.client && now>=deadline)
+                if (!advertising && !connected && now>=deadline)
                     throw winrt::hresult_error(winrt::hresult(0x80040300u+unsigned(server.adError())),
                                                L"广播未启动，请检查蓝牙或停止其他广播后重试");
-                if (!advertising && !peer.client) peer.stage=Stage::Starting;
+                if (!advertising && !connected) peer.stage=Stage::Starting;
                 // A suspended phone still has a live subscription. Only pulse
                 // the advertisement once after a previously connected phone
                 // has gone, never during first pairing or a brief transition.
@@ -229,6 +285,16 @@ class Engine {
                 {
                     std::lock_guard lk(mu);
                     end=!running;
+                    if(!end && requested) continue;
+                    view.two=slots.full();
+                    view.blocked=peers.blocked;
+                    view.names=slots.names;
+                    for(unsigned i=0;i<2;++i)
+                        view.ready[i]=!peers.blocked && peers.devices[i].stage==Stage::Ready;
+                    if(!end && multi && !view.ready[selected] && view.ready[1-selected]) {
+                        switchLocked(1-selected);
+                        continue;
+                    }
                     view.limited=limited;
                     view.target=peer.name;
                     view.boot=peer.boot;
@@ -236,14 +302,19 @@ class Engine {
                     view.keyboard=format==hid::Format::Combo && peer.keyboard;
                     view.mapReads=peer.mapReads;
                     bool changed=target.id!=peer.id || target.revision!=peer.revision ||
-                                 target.boot!=peer.boot || target.keyboard!=peer.keyboard;
+                                 target.boot!=peer.boot || target.keyboard!=peer.keyboard ||
+                                 (multi && target.stage!=peer.stage);
                     if (end || changed || peer.stage!=Stage::Ready) resetLocked();
                     if (changed) ++view.session;
                     clear=std::exchange(neutral,false);
                     if (!end && view.stage!=Stage::Captured) view.stage=peer.stage;
                     if (!end && !clear && view.stage==Stage::Captured) {
                         // Never let coalescing erase the independent wake motion.
-                        if (wake) { waking=true; packet=std::exchange(wake,std::nullopt); }
+                        if(parking) {
+                            if(now>=parking->deadline) resetLocked();
+                            else { parkingStep=true; packet=parking->step; }
+                        }
+                        else if (wake) { waking=true; packet=std::exchange(wake,std::nullopt); }
                         else livePending=!reports.empty() || (reports.held() && now-last>=95ms);
                     } else if (view.testing && now>=testDue) {
                         // Sweep both axes through the origin, including an inward
@@ -256,7 +327,10 @@ class Engine {
                     }
                     notifying=clear || livePending || packet.has_value();
                 }
-                if (clear) release();
+                if (clear && !release()) {
+                    std::lock_guard guard(mu);
+                    if(parking) resetLocked();
+                }
                 if (end) return;
                 target=peer;
                 bool transmit=false;
@@ -264,7 +338,9 @@ class Engine {
                     bool valid=server.valid(target);
                     std::lock_guard lk(mu);
                     if (!valid) resetLocked();
-                    const bool activeInput=running && (testing ? view.testing : view.stage==Stage::Captured);
+                    if(parking && Clock::now()>=parking->deadline) resetLocked();
+                    const bool activeInput=running && (testing ? view.testing :
+                        view.stage==Stage::Captured && parkingStep==parking.has_value());
                     // Coalesce up to the last possible instant. In particular,
                     // a reversal can cancel unsent motion during validation.
                     if (livePending && activeInput) {
@@ -279,12 +355,12 @@ class Engine {
                 if (transmit) {
                     try {
                         if(keys) sendKey(*keys);
-                        else send(*packet,testing && (*packet)[2]!=0);
+                        else send(*packet,!multi && testing && (*packet)[2]!=0);
                     }
                     catch(winrt::hresult_error const& e) {
                         // Losing the subscriber during a guarded pointer test
                         // cancels the sweep, not the running mouse service.
-                        if((!testing && !keys) || e.code()!=E_ABORT) throw;
+                        if((!multi && !testing && !keys) || e.code()!=E_ABORT) throw;
                         std::lock_guard guard(mu);
                         resetLocked();
                         notifying=false;
@@ -296,7 +372,8 @@ class Engine {
                 notifying=false;
                 if (transmit) {
                     if (packet && *packet!=Report{}) ++view.delivered;
-                    if (packet && !testing && !waking) measureLocked(*packet,last);
+                    if(parkingStep && parking && --parking->remaining==0) resetLocked();
+                    if (packet && !testing && !waking && !parkingStep) measureLocked(*packet,last);
                     if (testing && view.testing) {
                         testDue=now+55ms;
                         if (++testStep==32) view.testing=false;
@@ -310,7 +387,7 @@ class Engine {
                     }
                 }
                 auto due = view.testing ? testDue : now+(view.stage==Stage::Captured ? 12ms : 130ms);
-                cv.wait_until(lk,due,[&]{return !running || neutral || wake ||
+                cv.wait_until(lk,due,[&]{return !running || neutral || wake || requested || parking ||
                     (view.testing && Clock::now()>=testDue) ||
                     (view.stage==Stage::Captured && !reports.empty());});
             }
@@ -324,13 +401,14 @@ class Engine {
         std::unique_lock lk(mu);
         unsigned retries=0;
         bool previouslyLive=false;
+        ble::Bindings slots;
         for (;;) {
             cv.wait(lk,[&]{return running || quit || view.stage==Stage::Stopping;});
             if (quit) return;
             lk.unlock();
             LONG code=0;
             std::wstring detail;
-            try { if (active()) session(retries,previouslyLive); }
+            try { if (active()) session(retries,previouslyLive,slots); }
             catch (winrt::hresult_error const& e) {
                 code=e.code().value;
                 detail=e.message().c_str();
@@ -338,6 +416,9 @@ class Engine {
             lk.lock();
             resetLocked();
             neutral=notifying=false;
+            requested.reset();
+            view.ready={};
+            slots.pending={};
             view.limited=false;
             view.keyboard=false;
             view.target.clear();
@@ -354,6 +435,10 @@ class Engine {
             }
             retries=0;
             previouslyLive=false;
+            slots={};
+            view.names={};
+            view.slot=0;
+            view.two=view.blocked=false;
             if (running && code) {
                 view.stage=Stage::Error;
                 view.error=code;
@@ -379,13 +464,21 @@ public:
         thread.join();
     }
     Snapshot state() { std::lock_guard lk(mu); return view; }
-    void start(hid::Format selected=hid::Format::Wheel) {
+    void start(hid::Format selected=hid::Format::Wheel,bool dualMode=false) {
         std::lock_guard lk(mu);
         if (view.stage!=Stage::Idle && view.stage!=Stage::Error) return;
         view={Stage::Starting,0,L"",false,view.session+1,{}};
         format=selected;
+        multi=dualMode;
         running=true;
         cv.notify_all();
+    }
+    bool select(unsigned slot) {
+        std::lock_guard lk(mu);
+        if(!running || !multi || view.blocked || slot>=2 || !view.ready[slot]) return false;
+        if(requested) return *requested==slot;
+        if(view.slot!=slot) switchLocked(slot);
+        return true;
     }
     void stop() {
         std::lock_guard lk(mu);
@@ -422,9 +515,23 @@ public:
         resetLocked();
         cv.notify_all();
     }
+    bool park(unsigned session,int side) {
+        std::lock_guard lk(mu);
+        if(!running || view.stage!=Stage::Captured || session!=view.session ||
+           requested || view.blocked || parking || (side!=0 && side!=1 && side!=3 && side!=4)) return false;
+        Park plan;
+        plan.step[side<2?1:2]=uint8_t(side==0 || side==3?-127:127);
+        plan.deadline=Clock::now()+std::chrono::milliseconds(420);
+        reports.reset();
+        wake.reset();
+        neutral=true;
+        parking=plan;
+        cv.notify_all();
+        return true;
+    }
     bool sendKeys(unsigned session,KeyReport const& keys) {
         std::lock_guard lk(mu);
-        if(!running || view.stage!=Stage::Captured || !view.keyboard || view.session!=session)
+        if(!running || view.stage!=Stage::Captured || parking || !view.keyboard || view.session!=session)
             return false;
         const bool ok=reports.key(keys);
         if(!ok) resetLocked();
@@ -433,7 +540,7 @@ public:
     }
     bool push(int dx,int dy,int wheel,unsigned buttons,int speed,bool reverse) {
         std::lock_guard lk(mu);
-        if (view.stage!=Stage::Captured) return false;
+        if (view.stage!=Stage::Captured || parking) return false;
         if(view.boot || format==hid::Format::Basic) wheel=0;
         bool ok=reports.input(dx,dy,wheel,buttons,speed,reverse);
         if (!ok) resetLocked();

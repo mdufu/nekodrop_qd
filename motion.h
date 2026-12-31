@@ -1,15 +1,29 @@
 #pragma once
 #include "displays.h"
+#include "reports.h"
+#include "buffer.h"
 
 namespace nm::screen {
-// The iPhone accepts relative reports and never returns its position. Keep
-// Windows travel (logical) separate from the hidden cursor (anchor), so the
-// phone can keep receiving motion even after Windows reaches a screen edge.
+// The host never returns its cursor position. Windows travel selects the
+// correct physical seam, but only completed HID travel can arm a return.
 class Motion {
+    Travel seen{};
+    ReturnBuffer threshold{};
+    std::optional<POINT> estimate;
     Edge pushing{};
     ULONGLONG since=0, last=0;
     LONG distance=0;
     bool exiting=false;
+    bool reached(const RECT& r,int side) const {
+        if(!estimate) return false;
+        switch(side) {
+        case 0:return estimate->x==r.left;
+        case 1:return estimate->x==r.right-1;
+        case 3:return estimate->y==r.top;
+        case 4:return estimate->y==r.bottom-1;
+        default:return false;
+        }
+    }
     static LONG rebase(LONG x,LONG lo,LONG hi) {
         LONG pad=(hi-lo)/8;
         return x<lo+pad || x>=hi-pad ? lo+(hi-lo)/2 : x;
@@ -28,8 +42,21 @@ class Motion {
     }
 public:
     struct Delta { LONG dx,dy; bool exit; };
+    void buffer(int level) {threshold.level=std::clamp(level,0,100);}
     POINT anchor{},logical{};
-    void begin(POINT p) { *this=Motion{}; anchor=logical=p; }
+    void begin(POINT p) {
+        *this=Motion{};
+        anchor=logical=p;
+    }
+    // Esc parks the host cursor toward the physical seam. Start at that
+    // seam, without charging a synthetic half-screen for each new capture.
+    void observe(const State& s,Travel total) {
+        const auto& r=s.rect;
+        if(!estimate) estimate=logical;
+        estimate->x=LONG(std::clamp<std::int64_t>(estimate->x+(total.x-seen.x),r.left,r.right-1));
+        estimate->y=LONG(std::clamp<std::int64_t>(estimate->y+(total.y-seen.y),r.top,r.bottom-1));
+        seen=total;
+    }
     POINT destination(const State& s) const {
         return exiting ? State::backAlong(logical,pushing) : s.back(logical);
     }
@@ -64,8 +91,13 @@ public:
             pushing=candidate;
         }
         last=now;
-        distance+=extra;
-        exiting=now-since>=240 && distance>=150;
+        // Fast swipes to the status bar and slow targeting at the edge must
+        // both stay on the device. Require sustained, deliberate overtravel.
+        distance=std::min<LONG>(threshold.pixels(),distance+extra);
+        // Accumulate the user's push immediately. Do not start the timer
+        // again when a delayed BLE completion reaches the same edge.
+        exiting=now-since>=ULONGLONG(threshold.ms()) && distance>=threshold.pixels() &&
+                reached(r,pushing.side);
         return {dx,dy,exiting};
     }
 };

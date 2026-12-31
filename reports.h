@@ -9,6 +9,16 @@ namespace nm {
 
 // Queue packets use signed 8-bit deltas. Widen only at the BLE boundary.
 using Report = std::array<std::uint8_t, 4>;
+// In-memory totals for this capture only. Count completed HID movement
+// after scaling, coalescing and compression. Never expose it through IPC.
+struct Travel {
+    std::int64_t x=0,y=0;
+    void add(const Report& packet) {
+        x+=std::int8_t(packet[1]);
+        y+=std::int8_t(packet[2]);
+    }
+    bool operator==(const Travel&) const = default;
+};
 inline constexpr auto reportMap = std::to_array<std::uint8_t>({
     0x05,0x01, 0x09,0x02, 0xA1,0x01, 0x85,0x01, // Mouse application, ID 1
     0x09,0x01, 0xA1,0x00,                       // Pointer, physical collection

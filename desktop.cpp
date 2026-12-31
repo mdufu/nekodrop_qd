@@ -1,6 +1,8 @@
-// NekoDrop owns every interactive control. The separate desktop process needs
-// a Win32 message target for display changes, suspend, timers and Escape only.
+// NekoDrop hosts the settings page. The desktop message target also serves
+// a temporary trackbar for the range control missing from NekoPage/1.
 #include "portal.h"
+#include "dual_display.h"
+#include "buffer_slider.h"
 #include "manual.h"
 #include "screen_link.h"
 #include "key_focus.h"
@@ -39,39 +41,72 @@ class Background {
     Engine<> engine;
     KeyFocus keys{engine};
     screen::Manager screens;
+    screen::DualManager dualScreens;
     screen::LinkGate screenLink;
     driver::Setup driverSetup;
     Portal<> portal{engine};
+    Portal<> second{engine};
     Manual<Engine<>> manual{engine};
     Link link;
+    BufferSlider slider;
     const std::wstring dir=dataDir();
-    bool linked=false, login=false;
+    bool linked=false, login=false, dual=false;
+    int lastSide=2,lastSide2=2;
+    unsigned lastSlot=0;
+    std::array<bool,2> lastReady{};
     bool combo=false, priorKeyboard=false, priorTyping=false, retryDisplay=false;
     ULONGLONG lastLink=0,lastTry=0,lastStats=0,until=0;
     unsigned notice=0,manualSession=0;
+    ExitCause lastExit=ExitCause::None;
     Stage previous=Stage::Offline;
 
     void note(unsigned id) {notice=id;until=GetTickCount64()+6000;}
-    void release() {
+    void release(ExitCause cause=ExitCause::User) {
         manual.stop();
-        portal.leave(true);
+        portal.leave(true,cause);
+        second.leave(true,cause);
         engine.release();
         keys.end();
     }
+    void escape() {
+        keys.end();
+        if(manual.running()) manual.stop();
+        else {portal.escape();second.escape();}
+    }
     void followMouse() {
         if(!combo) return;
-        if(!manual.running() && !portal.running()) {keys.end();return;}
-        if(keys.cancelled()) {release();return;}
+        if(!manual.running() && !portal.running() && !second.running()) {keys.end();return;}
+        if(portal.returning() || second.returning()) {keys.end();return;}
+        if(auto cause=keys.cancelled();cause!=ExitCause::None) {
+            if(cause==ExitCause::User) escape();
+            else release(cause);
+            return;
+        }
         if(!keys.open()) {
-            auto surface=portal.running()?portal.inputWindow():manual.inputWindow();
-            if(!keys.begin(win,surface,engine.state(),link.mapCtrl())) {release();return;}
+            auto surface=portal.running()?portal.inputWindow():
+                         second.running()?second.inputWindow():manual.inputWindow();
+            if(!keys.begin(win,surface,engine.state(),link.mapCtrl())) {release(ExitCause::Focus);return;}
         }
     }
     void halt() {
-        release();
+        slider.close();
+        release(ExitCause::Session);
         engine.stop();
         screenLink.reset();
-        portal.sync(screens.update(2),engine.state(),1,false);
+        screens.update(2);
+        dualScreens.update(false,false,2,0,0);
+        portal.sync({},engine.state(),1,false);
+        second.sync({},engine.state(),1,false);
+    }
+    void refreshLayout() {
+        slider.close();
+        manual.stop();
+        portal.sync({},engine.state(),1,false);
+        second.sync({},engine.state(),1,false);
+        keys.end();
+        if(dual) dualScreens.refreshLayout();
+        else screens.refreshLayout();
+        lastStats=0;
     }
     void command(Command c) {
         auto s=engine.state();
@@ -82,7 +117,10 @@ class Background {
         case Command::Start:
             if(s.stage==Stage::Idle || s.stage==Stage::Error) {
                 combo=link.keyboard();
-                engine.start(combo?hid::Format::Combo:hid::Format::Wheel);
+                lastExit=ExitCause::None;
+                dual=link.dualMode();
+                screenLink.reset();
+                engine.start(combo?hid::Format::Combo:hid::Format::Wheel,dual);
             }
             break;
         case Command::Stop: halt(); break;
@@ -99,7 +137,7 @@ class Background {
             if(s.stage==Stage::Ready && !s.testing) engine.testPointer(s.session);
             break;
         case Command::Grab:
-            if(s.stage==Stage::Ready && !s.testing && !portal.running() && !manual.running()) {
+            if(s.stage==Stage::Ready && !s.testing && !portal.running() && !second.running() && !manual.running()) {
                 manual.settings(link.speed(),link.reverse());
                 if(manual.start(s.session)) {manualSession=s.session;note(0);}
                 else note(1);
@@ -116,8 +154,21 @@ class Background {
             if(s.stage==Stage::Idle || s.stage==Stage::Error) PostMessageW(win,WM_CLOSE,0,0);
             break;
         case Command::Reposition:
-            if(s.stage==Stage::Ready || s.stage==Stage::Captured) screens.reposition(link.side());
+            if(s.stage==Stage::Ready || s.stage==Stage::Captured) {
+                if(!dual) screens.reposition(link.side());
+                else if(!s.two) dualScreens.reposition(link.side());
+            }
             break;
+        case Command::RefreshLayout:
+            if((s.stage==Stage::Ready || s.stage==Stage::Suspended) && !s.testing) refreshLayout();
+            break;
+        case Command::BufferSlider: {
+            HWND host{};DWORD tid{};
+            if(s.stage!=Stage::Captured && s.stage!=Stage::Stopping && !s.testing && link.pushBack() &&
+               manual_detail::Desktop::hostForeground(host,tid))
+                slider.show(host,link);
+            break;
+        }
         default: break; // Do not reopen a control window for a legacy Show.
         }
     }
@@ -142,31 +193,65 @@ class Background {
         auto c=link.take();
         if(c!=Command::None) command(c);
         auto state=engine.state();
+        slider.poll(state.stage!=Stage::Captured && state.stage!=Stage::Stopping && !state.testing);
         if(manual.running() && (state.stage!=Stage::Captured || state.session!=manualSession)) {
             manual.stop();
             state=engine.state();
         }
         manual.settings(link.speed(),link.reverse());
-        bool connected=state.stage==Stage::Ready || state.stage==Stage::Captured;
         auto before=driverSetup.status();
         bool available=driverSetup.poll(now,state.stage!=Stage::Captured);
         if(available && before!=DriverState::Unknown) retryDisplay=true;
         if(retryDisplay && state.stage==Stage::Ready) {
-            if(link.side()!=2) screens.retryFailed();
+            if(link.side()!=2) {
+                if(dual) dualScreens.retryFailed();
+                else screens.retryFailed();
+            }
             retryDisplay=false;
         }
-        auto screen=screens.update(screenLink.update(state.stage,link.side(),now));
-        portal.sync(screen,state,link.speed(),link.reverse());
+        // A changing subscription list must disarm both entry points, but
+        // must not unplug the user's displays during the handoff.
+        auto lifetime=dual && state.stage==Stage::Multiple?Stage::Suspended:state.stage;
+        auto goal=screenLink.update(lifetime,link.side(),now);
+        std::array<screen::State,2> views{};
+        // Wait for the previous worker's teardown without blocking dispatch
+        // of WM_DISPLAYCHANGE while Windows applies a display configuration.
+        if(dual) {
+            screens.update(2);
+            if(screens.idle())
+                views=dualScreens.update(goal!=2,state.two,goal,link.preset(0),link.preset(1));
+        } else {
+            dualScreens.update(false,false,2,0,0);
+            if(dualScreens.idle()) views[0]=screens.update(goal,link.preset(0));
+        }
+        auto& screen=views[0];
+        auto& other=views[1];
+        const bool pushBack=link.pushBack();
+        const int level=link.buffer();
+        portal.sync(screen,state,link.speed(),link.reverse(),dual,0,pushBack,level,&other);
+        second.sync(other,state,link.speed(),link.reverse(),dual,1,pushBack,level,&screen);
+        if(dual && !manual.running() && !portal.running() && !second.running() &&
+           state.stage==Stage::Ready && !state.testing && !state.blocked) {
+            if(portal.hover()) engine.select(0);
+            else if(second.hover()) engine.select(1);
+        }
         followMouse();
         state=engine.state();
+        for(auto cause:{portal.takeExit(),second.takeExit()}) if(cause!=ExitCause::None) {
+            lastExit=cause;
+            lastStats=0;
+        }
+        const bool connected=state.stage==Stage::Ready || state.stage==Stage::Captured;
+        const int side=portal.activeSide(), side2=second.activeSide();
         // Never refresh NekoDrop's page on every packet.
         const bool typing=state.stage==Stage::Captured && state.keyboard && keys.typing();
         if(c!=Command::None || previous!=state.stage || priorKeyboard!=state.keyboard ||
+           side!=lastSide || side2!=lastSide2 || state.slot!=lastSlot || state.ready!=lastReady ||
            priorTyping!=typing || before!=driverSetup.status() || now-lastStats>=1000) {
             Info i;
             i.revision=helperRevision;
             i.driver=driverSetup.status();
-            i.displayError=i.driver==DriverState::Failed?driverSetup.failure():screen.error;
+            i.displayError=i.driver==DriverState::Failed?driverSetup.failure():(screen.error?screen.error:other.error);
             i.keyboardCapable=true;i.keyboard=state.keyboard;i.typing=typing;
             priorKeyboard=state.keyboard;priorTyping=typing;
             i.online=true;i.login=login;i.testing=state.testing;i.boot=state.boot;
@@ -174,13 +259,24 @@ class Background {
             i.accepted=state.accepted;i.wheelSteps=state.wheelSteps;
             i.motionIntervalMs=state.motionIntervalMs;i.mapReads=state.mapReads;
             i.recoveries=state.recoveries;
-            if(screen.mode==screen::Mode::On) i.side=screen.side;
+            lastSide=i.side=side;
+            lastSide2=i.side2=side2;
+            lastSlot=i.slot=state.slot;
+            lastReady=i.ready=state.ready;
+            i.dualMode=dual;
+            i.two=state.two;
+            i.names=state.names;
+            i.presetFailed=screen.presetFailed;
+            i.presetFailed2=other.presetFailed;
             if(state.stage==Stage::Idle && link.autoReady() && !sessionUnlocked())
                 i.notice=noticeSessionUnavailable;
-            else if(now<until) i.notice=notice;
-            else if(screen.mode==screen::Mode::Conflict) i.notice=5;
-            else if(screen.mode==screen::Mode::Lost ||
-                    screen.mode==screen::Mode::Failed) i.notice=3;
+            else if(notice && now<until) i.notice=notice;
+            else if(screen.mode==screen::Mode::Conflict || other.mode==screen::Mode::Conflict) i.notice=5;
+            else if(screen.mode==screen::Mode::Lost || screen.mode==screen::Mode::Failed ||
+                    other.mode==screen::Mode::Lost || other.mode==screen::Mode::Failed ||
+                    (screen.mode==screen::Mode::On && side==2) ||
+                    (other.mode==screen::Mode::On && side2==2)) i.notice=3;
+            else if(state.stage!=Stage::Captured && state.stage!=Stage::Idle) i.notice=unsigned(lastExit);
             if(connected || state.stage==Stage::Suspended) i.target=state.target;
             link.publishInfo(i);
             lastStats=now;previous=state.stage;
@@ -191,22 +287,21 @@ class Background {
         switch(msg) {
         case WM_CREATE:
             login=startup::enabled();
-            if(!portal.init(win) || !manual.init(win) || !SetTimer(win,1,65,nullptr)) return -1;
+            if(!portal.init(win) || !second.init(win) || !manual.init(win) || !SetTimer(win,1,65,nullptr)) return -1;
             WTSRegisterSessionNotification(win,NOTIFY_FOR_THIS_SESSION);
             tick();
             return 0;
         case WM_TIMER:
             if(wp==1) tick();
-            else if(wp==119) portal.watch();
+            else if(wp==119) {portal.watch();second.watch();}
             else if(wp==120) manual.watch();
             return 0;
         case WM_HOTKEY:
-            if(wp==119) portal.leave(true);
+            if(wp==119) escape();
             if(wp==120) manual.stop();
             return 0;
         case WM_DISPLAYCHANGE:
-            manual.stop();
-            portal.sync({},engine.state(),1,false);
+            refreshLayout();
             break;
         case WM_POWERBROADCAST: if(wp==PBT_APMSUSPEND) halt(); break;
         case WM_WTSSESSION_CHANGE:
@@ -216,7 +311,7 @@ class Background {
         case WM_CLOSE: DestroyWindow(win); return 0;
         case WM_DESTROY:
             KillTimer(win,1);
-            halt(); manual.close(); portal.close();
+            halt(); manual.close(); portal.close(); second.close();
             WTSUnRegisterSessionNotification(win);
             link.close();
             PostQuitMessage(0);
